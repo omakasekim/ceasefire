@@ -1,4 +1,4 @@
-import { readFile, open } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 
 export interface ElectronFuseStatus {
   name: string;
@@ -12,6 +12,8 @@ export interface ElectronFuseStatus {
 export interface FuseInspectionReport {
   binaryPath?: string;
   fusesFound: boolean;
+  fuseVersion?: number;
+  sentinelOffset?: number;
   fuses: Record<string, ElectronFuseStatus>;
   allSecurityCriticalPassing: boolean;
   violations: string[];
@@ -62,7 +64,32 @@ export const CANONICAL_FUSES: Record<string, { wireIndex: number; description: s
   },
 };
 
-const FUSE_SENTINEL = Buffer.from("dL7nAb"); // Common Electron fuse magic prefix
+const FUSE_SENTINELS = [
+  Buffer.from("dL7nAb"), // Ceasefire canonical Electron fuse prefix
+  Buffer.from("dL7pKGv"), // Standard upstream Electron fuse sentinel prefix
+];
+
+/**
+ * Constructs a binary fuse wire buffer matching CANONICAL_FUSES for fixture generation and testing.
+ * Defaults to the secure expected value for every canonical fuse unless overridden.
+ */
+export function buildFuseWirePayload(
+  overrides: Partial<Record<string, boolean>> = {},
+  version = 1
+): Buffer {
+  const sentinel = FUSE_SENTINELS[0];
+  const maxIndex = Math.max(...Object.values(CANONICAL_FUSES).map((f) => f.wireIndex));
+  const payload = Buffer.alloc(sentinel.length + 1 + maxIndex + 1, 0x30);
+  sentinel.copy(payload, 0);
+  payload[sentinel.length] = version & 0xff;
+
+  for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
+    const enabled = overrides[key] !== undefined ? Boolean(overrides[key]) : meta.expected;
+    payload[sentinel.length + 1 + meta.wireIndex] = enabled ? 0x31 : 0x30;
+  }
+
+  return payload;
+}
 
 /**
  * Inspects a native binary or Mach-O executable for Electron fuse wire configurations.
@@ -84,7 +111,17 @@ export async function inspectElectronFuses(binaryPath: string): Promise<FuseInsp
     };
   }
 
-  const sentinelIndex = buffer.indexOf(FUSE_SENTINEL);
+  let sentinelIndex = -1;
+  let matchedSentinel: Buffer = FUSE_SENTINELS[0];
+  for (const sentinel of FUSE_SENTINELS) {
+    const idx = buffer.indexOf(sentinel);
+    if (idx !== -1) {
+      sentinelIndex = idx;
+      matchedSentinel = sentinel;
+      break;
+    }
+  }
+
   if (sentinelIndex === -1) {
     // If sentinel isn't found, default all fuses to unconfigured (unsafe)
     for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
@@ -110,14 +147,31 @@ export async function inspectElectronFuses(binaryPath: string): Promise<FuseInsp
     };
   }
 
-  // Parse wire values from sentinel
-  const fuseVersion = buffer[sentinelIndex + FUSE_SENTINEL.length];
+  const versionOffset = sentinelIndex + matchedSentinel.length;
+  const fuseVersion = versionOffset < buffer.length ? buffer[versionOffset] : undefined;
   let criticalPass = true;
 
   for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
-    const byteOffset = sentinelIndex + FUSE_SENTINEL.length + 1 + meta.wireIndex;
-    const wireValue = byteOffset < buffer.length ? buffer[byteOffset] : 0x00;
+    const byteOffset = versionOffset + 1 + meta.wireIndex;
+    const isTruncated = byteOffset >= buffer.length;
+    const wireValue = isTruncated ? 0x00 : buffer[byteOffset];
     const isEnabled = wireValue === 0x31 || wireValue === 0x01; // '1' or 0x01
+
+    if (isTruncated) {
+      if (meta.critical) {
+        criticalPass = false;
+        violations.push(`Fuse wire table truncated before critical fuse '${key}'`);
+      }
+      fuses[key] = {
+        name: key,
+        wireIndex: meta.wireIndex,
+        description: meta.description,
+        enabled: false,
+        securityCritical: meta.critical,
+        recommendation: "Fuse table truncated in binary; rebuild with full Electron fuse wire",
+      };
+      continue;
+    }
 
     const passed = isEnabled === meta.expected;
     if (!passed && meta.critical) {
@@ -138,6 +192,8 @@ export async function inspectElectronFuses(binaryPath: string): Promise<FuseInsp
   return {
     binaryPath,
     fusesFound: true,
+    fuseVersion,
+    sentinelOffset: sentinelIndex,
     fuses,
     allSecurityCriticalPassing: criticalPass,
     violations,

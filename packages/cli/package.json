@@ -1,6 +1,6 @@
 {
   "name": "@ceasefire/cli",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Unified CLI binary and attack visualizer for Ceasefire",
   "type": "module",
   "bin": {

@@ -1,0 +1,229 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+
+export const GENESIS_HASH = "0".repeat(64);
+
+export type AuditEventType =
+  | "GRANT_REGISTERED"
+  | "GRANT_REVOKED"
+  | "DENY_RULE_REGISTERED"
+  | "DENY_RULE_REMOVED"
+  | "ACCESS_ALLOWED"
+  | "ACCESS_DENIED"
+  | "ACTION_PROPOSED"
+  | "ACTION_APPROVED"
+  | "ACTION_REJECTED"
+  | "ACTION_COMMITTED"
+  | "CUSTOM";
+
+export interface AuditLedgerEntry {
+  seq: number;
+  timestampMs: number;
+  eventType: AuditEventType;
+  actor: string;
+  payload: Record<string, unknown>;
+  prevHash: string;
+  entryHash: string;
+  hmacTag?: string;
+}
+
+export interface LedgerVerificationResult {
+  valid: boolean;
+  checkedEntries: number;
+  headHash: string;
+  errors: string[];
+}
+
+/**
+ * Deterministic canonical JSON serializer with recursively sorted keys.
+ * Guarantees byte-identical output across runtimes and operating systems.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const pairs: string[] = [];
+  for (const key of keys) {
+    const v = obj[key];
+    if (v !== undefined) {
+      pairs.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+    }
+  }
+  return "{" + pairs.join(",") + "}";
+}
+
+function computeEntryHash(
+  seq: number,
+  timestampMs: number,
+  eventType: AuditEventType,
+  actor: string,
+  payload: Record<string, unknown>,
+  prevHash: string
+): string {
+  const preimage = canonicalJson({
+    seq,
+    timestampMs,
+    eventType,
+    actor,
+    payload,
+    prevHash,
+  });
+  return createHash("sha256").update(preimage).digest("hex");
+}
+
+function computeEntryHmac(entryHash: string, secret: string): string {
+  return createHmac("sha256", secret).update(entryHash).digest("hex");
+}
+
+/**
+ * Append-only, tamper-evident hash-chained audit ledger with optional HMAC-SHA256 authentication.
+ */
+export class AuditLedger {
+  private entries: AuditLedgerEntry[] = [];
+  private readonly hmacSecret?: string;
+
+  constructor(hmacSecret?: string) {
+    this.hmacSecret = hmacSecret;
+  }
+
+  public append(
+    eventType: AuditEventType,
+    actor: string,
+    payload: Record<string, unknown>,
+    timestampMs = Date.now()
+  ): AuditLedgerEntry {
+    const seq = this.entries.length;
+    const prevHash = seq === 0 ? GENESIS_HASH : this.entries[seq - 1].entryHash;
+    const clonedPayload = JSON.parse(canonicalJson(payload)) as Record<string, unknown>;
+    const entryHash = computeEntryHash(seq, timestampMs, eventType, actor, clonedPayload, prevHash);
+
+    const entry: AuditLedgerEntry = {
+      seq,
+      timestampMs,
+      eventType,
+      actor,
+      payload: clonedPayload,
+      prevHash,
+      entryHash,
+    };
+
+    if (this.hmacSecret) {
+      entry.hmacTag = computeEntryHmac(entryHash, this.hmacSecret);
+    }
+
+    this.entries.push(entry);
+    return { ...entry, payload: JSON.parse(canonicalJson(entry.payload)) as Record<string, unknown> };
+  }
+
+  public getEntries(): AuditLedgerEntry[] {
+    return this.entries.map((e) => ({
+      ...e,
+      payload: JSON.parse(canonicalJson(e.payload)) as Record<string, unknown>,
+    }));
+  }
+
+  public getLatestHash(): string {
+    return this.entries.length === 0 ? GENESIS_HASH : this.entries[this.entries.length - 1].entryHash;
+  }
+
+  public size(): number {
+    return this.entries.length;
+  }
+
+  public verify(hmacSecret = this.hmacSecret): LedgerVerificationResult {
+    return verifyLedger(this.entries, hmacSecret);
+  }
+
+  public toJSON(): string {
+    return canonicalJson({
+      genesisHash: GENESIS_HASH,
+      headHash: this.getLatestHash(),
+      entries: this.entries,
+    });
+  }
+}
+
+/**
+ * Independently verifies a hash-chained audit ledger for continuity, digest integrity,
+ * sequence monotonicity, and optional constant-time HMAC-SHA256 authenticity.
+ */
+export function verifyLedger(
+  entries: AuditLedgerEntry[],
+  hmacSecret?: string
+): LedgerVerificationResult {
+  const errors: string[] = [];
+
+  if (!Array.isArray(entries)) {
+    return {
+      valid: false,
+      checkedEntries: 0,
+      headHash: GENESIS_HASH,
+      errors: ["Ledger entries must be an array"],
+    };
+  }
+
+  let expectedPrevHash = GENESIS_HASH;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry || typeof entry !== "object") {
+      errors.push(`Entry ${i} is malformed`);
+      continue;
+    }
+
+    if (entry.seq !== i) {
+      errors.push(`Sequence mismatch at index ${i}: expected ${i}, got ${entry.seq}`);
+    }
+
+    if (entry.prevHash !== expectedPrevHash) {
+      errors.push(
+        `Hash chain break at seq ${i}: expected prevHash ${expectedPrevHash}, got ${entry.prevHash}`
+      );
+    }
+
+    const recomputed = computeEntryHash(
+      entry.seq,
+      entry.timestampMs,
+      entry.eventType,
+      entry.actor,
+      entry.payload ?? {},
+      entry.prevHash
+    );
+
+    if (typeof entry.entryHash !== "string" || !/^[0-9a-f]{64}$/i.test(entry.entryHash)) {
+      errors.push(`Invalid entryHash format at seq ${i}`);
+    } else {
+      const a = Buffer.from(recomputed, "hex");
+      const b = Buffer.from(entry.entryHash, "hex");
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        errors.push(`Entry digest tampered at seq ${i}`);
+      }
+    }
+
+    if (hmacSecret !== undefined) {
+      if (typeof entry.hmacTag !== "string" || !/^[0-9a-f]{64}$/i.test(entry.hmacTag)) {
+        errors.push(`Missing or malformed hmacTag at seq ${i}`);
+      } else {
+        const expectedTag = computeEntryHmac(recomputed, hmacSecret);
+        const a = Buffer.from(expectedTag, "hex");
+        const b = Buffer.from(entry.hmacTag, "hex");
+        if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          errors.push(`HMAC verification failed at seq ${i}`);
+        }
+      }
+    }
+
+    expectedPrevHash = typeof entry.entryHash === "string" ? entry.entryHash : expectedPrevHash;
+  }
+
+  return {
+    valid: errors.length === 0,
+    checkedEntries: entries.length,
+    headHash: entries.length === 0 ? GENESIS_HASH : expectedPrevHash,
+    errors,
+  };
+}

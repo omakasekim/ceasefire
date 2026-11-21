@@ -1,4 +1,13 @@
-                                                                                                           
+import { fnv1a64 } from "./fingerprint.js";
+
+                             
+                
+                
+              
+            
+             
+                 
+           
 
                                      
                           
@@ -7,7 +16,11 @@
                          
                  
                                 
+                      
+                        
  
+
+const MAX_SCAN_BODY_CHARS = 262144; // 256 KiB bounded scan to defeat ReDoS/OOM payloads
 
 /**
  * Deterministically analyzes HTTP response status, headers, and body tokens for anti-bot challenges.
@@ -15,17 +28,20 @@
 export function detectChallenge(
   statusCode        ,
   headers                                    ,
-  bodyText         
+  bodyText         ,
+  nowMs = Date.now()
 )                     {
-  const normHeaders                         = {};
-  for (const [k, v] of Object.entries(headers)) {
-    if (v !== undefined) {
+  const normHeaders                         = Object.create(null);
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (typeof v === "string") {
       normHeaders[k.toLowerCase()] = v.toLowerCase();
     }
   }
 
   const evidence           = [];
-  const body = (bodyText ?? "").toLowerCase();
+  const rawBody = typeof bodyText === "string" ? bodyText : "";
+  const body = (rawBody.length > MAX_SCAN_BODY_CHARS ? rawBody.slice(0, MAX_SCAN_BODY_CHARS) : rawBody).toLowerCase();
+  const retryAfterSec = parseRetryAfter(normHeaders["retry-after"], nowMs);
 
   // 1. Cloudflare Detection
   const cfMitigated = normHeaders["cf-mitigated"];
@@ -33,76 +49,149 @@ export function detectChallenge(
   const server = normHeaders["server"] ?? "";
   const isCloudflareServer = server.includes("cloudflare");
 
-  if (cfMitigated === "challenge" || body.includes("__cf_chl_opt") || body.includes("cloudflare ray id:")) {
+  if (
+    cfMitigated === "challenge" ||
+    body.includes("__cf_chl_opt") ||
+    body.includes("cloudflare ray id:") ||
+    body.includes("/cdn-cgi/challenge-platform/") ||
+    body.includes("cf-turnstile")
+  ) {
     evidence.push("Cloudflare Turnstile / Challenge Interstitial detected");
-    return {
+    if (cfMitigated === "challenge") evidence.push("header:cf-mitigated=challenge");
+    if (body.includes("__cf_chl_opt")) evidence.push("token:__cf_chl_opt");
+    if (body.includes("/cdn-cgi/challenge-platform/")) evidence.push("token:challenge-platform");
+    if (body.includes("cf-turnstile")) evidence.push("token:cf-turnstile");
+    return finalize({
       vendor: "cloudflare",
       isBlocked: statusCode === 403 || statusCode === 429 || statusCode === 503,
       isChallengeInterstitial: true,
-      retryAfterSec: parseRetryAfter(normHeaders["retry-after"]),
+      retryAfterSec,
       rayId: cfRay,
       fingerprintEvidence: evidence,
-    };
+      confidence: Math.min(100, 75 + evidence.length * 10),
+    });
   }
 
   // 2. DataDome Detection
-  if (normHeaders["x-datadome"] || body.includes("captcha-delivery.com") || body.includes("datadome")) {
+  if (
+    normHeaders["x-datadome"] ||
+    normHeaders["x-dd-b"] ||
+    body.includes("captcha-delivery.com") ||
+    body.includes("datadome")
+  ) {
     evidence.push("DataDome protection payload identified");
-    return {
+    if (normHeaders["x-datadome"]) evidence.push("header:x-datadome");
+    if (body.includes("captcha-delivery.com")) evidence.push("token:captcha-delivery.com");
+    return finalize({
       vendor: "datadome",
       isBlocked: statusCode === 403 || statusCode === 429,
       isChallengeInterstitial: true,
-      retryAfterSec: parseRetryAfter(normHeaders["retry-after"]),
+      retryAfterSec,
       fingerprintEvidence: evidence,
-    };
+      confidence: Math.min(100, 75 + evidence.length * 10),
+    });
   }
 
   // 3. PerimeterX Detection
-  if (body.includes("_pxcaptcha") || body.includes("perimeterx") || normHeaders["x-px-block"]) {
+  if (
+    body.includes("_pxcaptcha") ||
+    body.includes("perimeterx") ||
+    normHeaders["x-px-block"] ||
+    body.includes("px-captcha")
+  ) {
     evidence.push("PerimeterX captcha challenge page identified");
-    return {
+    if (normHeaders["x-px-block"]) evidence.push("header:x-px-block");
+    if (body.includes("_pxcaptcha")) evidence.push("token:_pxcaptcha");
+    return finalize({
       vendor: "perimeterx",
-      isBlocked: statusCode === 403,
+      isBlocked: statusCode === 403 || statusCode === 429,
       isChallengeInterstitial: true,
+      retryAfterSec,
       fingerprintEvidence: evidence,
-    };
+      confidence: Math.min(100, 75 + evidence.length * 10),
+    });
   }
 
   // 4. Akamai Detection
-  if (normHeaders["x-akamai-transformed"] && (statusCode === 403 || statusCode === 429)) {
+  if (
+    (normHeaders["x-akamai-transformed"] || body.includes("_abck") || body.includes("akamai ghost")) &&
+    (statusCode === 403 || statusCode === 429)
+  ) {
     evidence.push("Akamai Ghost Bot Manager barrier identified");
-    return {
+    if (normHeaders["x-akamai-transformed"]) evidence.push("header:x-akamai-transformed");
+    if (body.includes("_abck")) evidence.push("token:_abck");
+    return finalize({
       vendor: "akamai",
       isBlocked: true,
       isChallengeInterstitial: true,
-      retryAfterSec: parseRetryAfter(normHeaders["retry-after"]),
+      retryAfterSec,
       fingerprintEvidence: evidence,
-    };
+      confidence: Math.min(100, 75 + evidence.length * 10),
+    });
   }
 
-  // 5. Generic HTTP 429 / 403
+  // 5. AWS WAF Detection
+  const awsWafAction = normHeaders["x-amzn-waf-action"];
+  if (
+    awsWafAction === "captcha" ||
+    awsWafAction === "challenge" ||
+    body.includes("awswafintegration") ||
+    body.includes("aws-waf-token")
+  ) {
+    evidence.push("AWS WAF managed challenge or captcha detected");
+    if (awsWafAction) evidence.push(`header:x-amzn-waf-action=${awsWafAction}`);
+    return finalize({
+      vendor: "aws-waf",
+      isBlocked: statusCode === 403 || statusCode === 405 || statusCode === 429 || statusCode === 202,
+      isChallengeInterstitial: true,
+      retryAfterSec,
+      fingerprintEvidence: evidence,
+      confidence: Math.min(100, 75 + evidence.length * 10),
+    });
+  }
+
+  // 6. Generic HTTP 429 / 403
   if (statusCode === 429 || (statusCode === 403 && (isCloudflareServer || body.includes("access denied")))) {
     evidence.push("Generic WAF throttle or access prohibition");
-    return {
+    return finalize({
       vendor: isCloudflareServer ? "cloudflare" : "generic-waf",
       isBlocked: true,
       isChallengeInterstitial: false,
-      retryAfterSec: parseRetryAfter(normHeaders["retry-after"]),
+      retryAfterSec,
       rayId: cfRay,
       fingerprintEvidence: evidence,
-    };
+      confidence: 65,
+    });
   }
 
-  return {
+  return finalize({
     vendor: "none",
     isBlocked: false,
     isChallengeInterstitial: false,
     fingerprintEvidence: [],
+    confidence: 0,
+  });
+}
+
+function finalize(telemetry                    )                     {
+  const sortedEvidence = [...telemetry.fingerprintEvidence].sort();
+  return {
+    ...telemetry,
+    evidenceHash: fnv1a64(`${telemetry.vendor}|${sortedEvidence.join("|")}`),
   };
 }
 
-function parseRetryAfter(headerValue         )                     {
+function parseRetryAfter(headerValue                    , nowMs        )                     {
   if (!headerValue) return undefined;
-  const parsed = parseInt(headerValue, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = parseInt(trimmed, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const deltaSec = Math.ceil((dateMs - nowMs) / 1000);
+    return Math.max(0, deltaSec);
+  }
+  return undefined;
 }

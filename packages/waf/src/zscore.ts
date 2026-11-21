@@ -1,0 +1,133 @@
+export interface ZScoreConfig {
+  windowSize: number;
+  zThreshold: number;
+  minSamples: number;
+}
+
+export interface ZScoreObservation {
+  value: number;
+  mean: number;
+  stdDev: number;
+  zScore: number;
+  isAnomaly: boolean;
+  direction: "HIGH" | "LOW" | "NORMAL";
+  sampleCount: number;
+}
+
+export interface ZScoreSnapshot {
+  windowSize: number;
+  zThreshold: number;
+  minSamples: number;
+  sampleCount: number;
+  mean: number;
+  stdDev: number;
+}
+
+/**
+ * Deterministic rolling Z-score anomaly detector for edge traffic, latency, or pricing telemetry.
+ * Evaluates each incoming sample against the preceding rolling window before admitting it.
+ */
+export class RollingZScoreMonitor {
+  private readonly config: ZScoreConfig;
+  private window: number[] = [];
+
+  constructor(config: Partial<ZScoreConfig> = {}) {
+    const windowSize = config.windowSize ?? 32;
+    const zThreshold = config.zThreshold ?? 3.0;
+    const minSamples = config.minSamples ?? 5;
+
+    if (!Number.isInteger(windowSize) || windowSize < 2) {
+      throw new Error("windowSize must be an integer >= 2");
+    }
+    if (!Number.isFinite(zThreshold) || zThreshold <= 0) {
+      throw new Error("zThreshold must be a finite positive number");
+    }
+    if (!Number.isInteger(minSamples) || minSamples < 2 || minSamples > windowSize) {
+      throw new Error("minSamples must be an integer between 2 and windowSize");
+    }
+
+    this.config = { windowSize, zThreshold, minSamples };
+  }
+
+  public observe(value: number): ZScoreObservation {
+    if (!Number.isFinite(value)) {
+      throw new Error(`RollingZScoreMonitor requires finite numeric input, received: ${value}`);
+    }
+
+    const priorCount = this.window.length;
+    const { mean, stdDev } = this.computeStats(this.window);
+
+    let zScore = 0;
+    let isAnomaly = false;
+    let direction: "HIGH" | "LOW" | "NORMAL" = "NORMAL";
+
+    if (priorCount >= this.config.minSamples) {
+      if (stdDev === 0) {
+        if (value !== mean) {
+          zScore = value > mean ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+          isAnomaly = true;
+          direction = value > mean ? "HIGH" : "LOW";
+        }
+      } else {
+        zScore = (value - mean) / stdDev;
+        if (Math.abs(zScore) >= this.config.zThreshold) {
+          isAnomaly = true;
+          direction = zScore > 0 ? "HIGH" : "LOW";
+        }
+      }
+    }
+
+    // Admit observation into bounded window (quarantine extreme anomalies only if caller wishes;
+    // by default we still slide the window cleanly after scoring).
+    this.window.push(value);
+    if (this.window.length > this.config.windowSize) {
+      this.window.shift();
+    }
+
+    return {
+      value,
+      mean,
+      stdDev,
+      zScore: Number.isFinite(zScore) ? Number(zScore.toFixed(6)) : zScore,
+      isAnomaly,
+      direction,
+      sampleCount: this.window.length,
+    };
+  }
+
+  public getSnapshot(): ZScoreSnapshot {
+    const { mean, stdDev } = this.computeStats(this.window);
+    return {
+      windowSize: this.config.windowSize,
+      zThreshold: this.config.zThreshold,
+      minSamples: this.config.minSamples,
+      sampleCount: this.window.length,
+      mean,
+      stdDev,
+    };
+  }
+
+  public reset(): void {
+    this.window = [];
+  }
+
+  private computeStats(samples: number[]): { mean: number; stdDev: number } {
+    if (samples.length === 0) {
+      return { mean: 0, stdDev: 0 };
+    }
+    let mean = 0;
+    let m2 = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i];
+      const delta = x - mean;
+      mean += delta / (i + 1);
+      const delta2 = x - mean;
+      m2 += delta * delta2;
+    }
+    const variance = m2 / samples.length;
+    return {
+      mean: Number(mean.toFixed(6)),
+      stdDev: Number(Math.sqrt(Math.max(0, variance)).toFixed(6)),
+    };
+  }
+}

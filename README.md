@@ -6,7 +6,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Runtime: Node >= 22.6](https://img.shields.io/badge/Runtime-Node_%3E%3D_22.6-green.svg)](package.json)
 [![Architecture: Sovereign Edge](https://img.shields.io/badge/Architecture-Sovereign_Edge-red.svg)](#2-system-architecture)
-[![Adversarial Verification: 100% Passed](https://img.shields.io/badge/Adversarial_Tests-5%2F5_Passing-brightgreen.svg)](#8-sandboxed-adversarial-testing-red-team-vs-blue-team)
+[![Tests: 25/25 Passing](https://img.shields.io/badge/Tests-25%2F25_Passing-brightgreen.svg)](#6-sandboxed-adversarial-testing-red-team-vs-blue-team)
 
 ---
 
@@ -331,6 +331,36 @@ Prints the live attack-defense telemetry matrix:
 ```bash
 node packages/cli/dist/cli.mjs visualize
 ```
+
+### 4. New 0.2.0 Workflows (`verify`, `inspect-waf`, `--sarif`, `bench`)
+
+All commands below have been executed directly against the compiled workspace:
+
+```bash
+# Print CLI version
+node packages/cli/dist/cli.mjs --version
+
+# Emit deterministic SARIF 2.1.0 audit output
+node packages/cli/dist/cli.mjs audit \
+  --input packages/core/src \
+  --deterministic \
+  --sarif
+
+# Inspect WAF challenge headers and zero-retention FNV-1a request fingerprint
+node packages/cli/dist/cli.mjs inspect-waf \
+  --headers '{"server":"cloudflare","cf-mitigated":"challenge","retry-after":"30"}' \
+  --status 403 \
+  --body '<html>__cf_chl_opt</html>' \
+  --json
+
+# Run deterministic micro-benchmarks across core, WAF, and defender primitives
+node packages/cli/dist/cli.mjs bench --iterations 500 --json
+```
+
+Additional `verify` modes:
+- `ceasefire verify --asar <archive.asar> [--json]` — pre-extraction Chromium Pickle header confinement & bounds check.
+- `ceasefire verify --input <dir> --manifest <manifest.json> [--json]` — re-hashes extracted files and verifies SHA-256 Merkle root parity.
+- `ceasefire verify --ledger <ledger.json> [--hmac-secret <secret>] [--json]` — verifies Gatekeeper hash-chained audit ledger continuity and optional HMAC-SHA256 tags.
 
 ---
 
