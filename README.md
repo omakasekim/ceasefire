@@ -387,7 +387,7 @@ As of 0.1.1 (2026-11-08), `npm audit` reports no known vulnerabilities. The `glo
 Ceasefire is released under the **Apache License, Version 2.0**.  
 See [`LICENSE`](LICENSE) for details.
 
-Developed by **Jeong Hoon (Jeffrey) Kim** ([@Aetherx86](https://github.com/Aetherx86))  
+Developed by **Jeong Hoon (Jeffrey) Kim** ([@omakasekim](https://github.com/omakasekim))  
 Systems Security Researcher & Applied Cryptographer  
 Hanyang University, Seoul, South Korea  
-*Affiliated Systems: [sentinel-kit](https://github.com/Aetherx86/sentinel-kit), [rea](https://github.com/Aetherx86/rea), [zk-hyperVM](https://github.com/Aetherx86/zk-hyperVM)*
+*Affiliated Systems: [sentinel-kit](https://github.com/omakasekim/sentinel-kit), [rea](https://github.com/omakasekim/rea), [zk-hyperVM](https://github.com/omakasekim/zk-hyperVM)*

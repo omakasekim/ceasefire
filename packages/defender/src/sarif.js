@@ -146,7 +146,7 @@ export function toSarifReport(
           driver: {
             name: "Ceasefire Defender",
             version: toolVersion,
-            informationUri: "https://github.com/Aetherx86/ceasefire",
+            informationUri: "https://github.com/omakasekim/ceasefire",
             rules,
           },
         },
