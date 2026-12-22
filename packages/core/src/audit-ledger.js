@@ -36,24 +36,69 @@ export const GENESIS_HASH = "0".repeat(64);
 /**
  * Deterministic canonical JSON serializer with recursively sorted keys.
  * Guarantees byte-identical output across runtimes and operating systems.
+ * Follows JSON.stringify semantics for values JSON cannot hold: `toJSON()` is honoured
+ * (Dates become ISO strings), undefined / functions / symbols are dropped from objects
+ * and become `null` inside arrays.
  */
 export function canonicalJson(value         )         {
+  return canonicalJsonValue(value) ?? "null";
+}
+
+function canonicalJsonValue(input         )                     {
+  let value = input;
+  if (value !== null && typeof value === "object" && typeof (value                        ).toJSON === "function") {
+    value = (value                             ).toJSON();
+  }
+  if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+    return undefined;
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+    return "[" + value.map((item) => canonicalJsonValue(item) ?? "null").join(",") + "]";
   }
   const obj = value                           ;
   const keys = Object.keys(obj).sort();
   const pairs           = [];
   for (const key of keys) {
-    const v = obj[key];
+    const v = canonicalJsonValue(obj[key]);
     if (v !== undefined) {
-      pairs.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+      pairs.push(`${JSON.stringify(key)}:${v}`);
     }
   }
   return "{" + pairs.join(",") + "}";
+}
+
+/**
+ * SHA-256 over canonicalJson({ seq, timestampMs, eventType, actor, payload, prevHash }),
+ * built by concatenation (keys in sorted order) around an already-canonical payload so
+ * append() serializes the payload once instead of three times.
+ */
+function hashEntryPreimage(
+  seq        ,
+  timestampMs        ,
+  eventType                ,
+  actor        ,
+  payloadJson        ,
+  prevHash        
+)         {
+  const fields                                      = [
+    ["actor", canonicalJsonValue(actor)],
+    ["eventType", canonicalJsonValue(eventType)],
+    ["payload", payloadJson],
+    ["prevHash", canonicalJsonValue(prevHash)],
+    ["seq", canonicalJsonValue(seq)],
+    ["timestampMs", canonicalJsonValue(timestampMs)],
+  ];
+  const preimage =
+    "{" +
+    fields
+      .filter((f)                        => f[1] !== undefined)
+      .map(([k, v]) => `"${k}":${v}`)
+      .join(",") +
+    "}";
+  return createHash("sha256").update(preimage).digest("hex");
 }
 
 function computeEntryHash(
@@ -64,15 +109,7 @@ function computeEntryHash(
   payload                         ,
   prevHash        
 )         {
-  const preimage = canonicalJson({
-    seq,
-    timestampMs,
-    eventType,
-    actor,
-    payload,
-    prevHash,
-  });
-  return createHash("sha256").update(preimage).digest("hex");
+  return hashEntryPreimage(seq, timestampMs, eventType, actor, canonicalJson(payload), prevHash);
 }
 
 function computeEntryHmac(entryHash        , secret        )         {
@@ -98,8 +135,10 @@ export class AuditLedger {
   )                   {
     const seq = this.entries.length;
     const prevHash = seq === 0 ? GENESIS_HASH : this.entries[seq - 1].entryHash;
-    const clonedPayload = JSON.parse(canonicalJson(payload))                           ;
-    const entryHash = computeEntryHash(seq, timestampMs, eventType, actor, clonedPayload, prevHash);
+    const payloadJson = canonicalJson(payload);
+    const clonedPayload = JSON.parse(payloadJson)                           ;
+    // canonicalJson is idempotent on its own output, so hashing payloadJson equals hashing clonedPayload
+    const entryHash = hashEntryPreimage(seq, timestampMs, eventType, actor, payloadJson, prevHash);
 
     const entry                   = {
       seq,
@@ -116,7 +155,7 @@ export class AuditLedger {
     }
 
     this.entries.push(entry);
-    return { ...entry, payload: JSON.parse(canonicalJson(entry.payload))                            };
+    return { ...entry, payload: JSON.parse(payloadJson)                            };
   }
 
          getEntries()                     {

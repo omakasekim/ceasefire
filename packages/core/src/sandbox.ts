@@ -1,5 +1,5 @@
-import { realpathSync, existsSync } from "node:fs";
-import { dirname, resolve, relative, isAbsolute } from "node:path";
+import { realpathSync, existsSync, lstatSync, readlinkSync } from "node:fs";
+import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
 
 export interface SandboxPolicy {
   allowedRoots: string[];
@@ -24,72 +24,63 @@ const DANGEROUS_ENV_KEYS = new Set([
 
 /**
  * Checks whether a hostname or IP literal resolves to loopback, private RFC1918,
- * link-local / cloud metadata (169.254.0.0/16), unspecified, or obfuscated numeric IPv4.
+ * link-local / cloud metadata (169.254.0.0/16), unspecified, multicast or other
+ * reserved space. Understands obfuscated IPv4 (integer, hex, octal and inet_aton short
+ * forms such as 127.1), trailing-dot FQDNs, and IPv6 in any spelling, including
+ * IPv4-mapped (::ffff:7f00:1, as WHATWG URL normalizes it), IPv4-compatible, NAT64,
+ * 6to4 and Teredo addresses. Unparseable IPv6 literals fail closed.
  */
 export function isPrivateOrReservedHost(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  let host = rawHost.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  // DNS treats "localhost." and "localhost" as the same name
+  host = host.replace(/\.+$/, "");
   if (!host) return true;
 
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "0.0.0.0" ||
-    host === "::" ||
-    host === "::1" ||
-    host === "metadata.google.internal"
-  ) {
+  if (host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal") {
     return true;
   }
 
-  // IPv6 private / link-local / IPv4-mapped ranges
   if (host.includes(":")) {
-    const v4Mapped = host.match(/^::ffff:([0-9.]+)$/);
-    if (v4Mapped) {
-      return isPrivateIPv4(v4Mapped[1]);
-    }
-    const firstHextet = parseInt(host.split(":")[0] || "0", 16);
-    if (Number.isFinite(firstHextet)) {
-      // fc00::/7 (Unique Local) and fe80::/10 (Link-Local)
-      if ((firstHextet & 0xfe00) === 0xfc00) return true;
-      if ((firstHextet & 0xffc0) === 0xfe80) return true;
-    }
-    return false;
+    const hextets = parseIPv6(host.replace(/%.*$/, ""));
+    return hextets === null ? true : isReservedIPv6(hextets);
   }
 
-  // Single integer IPv4 obfuscation (e.g. 2130706433 = 127.0.0.1) or hex 0x7f000001
-  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) {
-    const num = Number(host);
-    if (!Number.isFinite(num) || num < 0 || num > 0xffffffff) return true;
-    const ip = [
-      (num >>> 24) & 0xff,
-      (num >>> 16) & 0xff,
-      (num >>> 8) & 0xff,
-      num & 0xff,
-    ].join(".");
-    return isPrivateIPv4(ip);
-  }
-
-  // Dotted IPv4 (including octal/hex octet obfuscations such as 0177.0.0.1)
-  const parts = host.split(".");
-  if (parts.length === 4 && parts.every((p) => /^(0x[0-9a-f]+|0[0-7]*|\d+)$/i.test(p))) {
-    const octets = parts.map((p) => {
-      if (p.startsWith("0x")) return parseInt(p, 16);
-      if (p.length > 1 && p.startsWith("0")) return parseInt(p, 8);
-      return parseInt(p, 10);
-    });
-    if (octets.some((o) => !Number.isFinite(o) || o < 0 || o > 255)) return true;
-    return isPrivateIPv4(octets.join("."));
-  }
-
-  return false;
+  const v4 = parseIPv4Loose(host);
+  if (v4 === undefined) return false; // ordinary DNS name
+  if (v4 === null) return true; // numeric-looking but out of range: fail closed
+  return isReservedIPv4(v4);
 }
 
-function isPrivateIPv4(ip: string): boolean {
-  const parts = ip.split(".").map((n) => parseInt(n, 10));
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
+/**
+ * inet_aton-style IPv4 parsing: 1-4 dot-separated parts in decimal, octal (leading 0)
+ * or hex (0x); the last part fills the remaining bytes. Returns undefined when the host
+ * is not numeric at all, null when it is numeric but invalid.
+ */
+function parseIPv4Loose(host: string): number | null | undefined {
+  const parts = host.split(".");
+  if (parts.length > 4 || !parts.every((p) => /^(0x[0-9a-f]*|\d+)$/i.test(p))) return undefined;
+  const nums = parts.map((p) => {
+    if (/^0x/i.test(p)) return p.length === 2 ? 0 : parseInt(p.slice(2), 16);
+    if (p.length > 1 && p.startsWith("0")) return /^[0-7]+$/.test(p) ? parseInt(p, 8) : NaN;
+    return parseInt(p, 10);
+  });
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  const last = nums[nums.length - 1];
+  const head = nums.slice(0, -1);
+  if (head.some((n) => n > 255)) return null;
+  if (last >= 2 ** (8 * (5 - nums.length))) return null;
+  let value = 0;
+  head.forEach((n, i) => {
+    value += n * 2 ** (8 * (3 - i));
+  });
+  return value + last;
+}
+
+function isReservedIPv4(ip: number): boolean {
+  const a = Math.floor(ip / 2 ** 24) & 0xff;
+  const b = Math.floor(ip / 2 ** 16) & 0xff;
+  const c = Math.floor(ip / 2 ** 8) & 0xff;
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 127) return true; // 127.0.0.0/8
@@ -97,6 +88,62 @@ function isPrivateIPv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, broadcast
+  return false;
+}
+
+/** Parses an IPv6 literal (with optional embedded dotted IPv4 tail) into 8 hextets. */
+function parseIPv6(host: string): number[] | null {
+  let text = host;
+  let tail: number[] = [];
+  const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
+  if (dotted) {
+    const octets = dotted[2].split(".").map(Number);
+    if (octets.some((o) => o > 255)) return null;
+    tail = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    text = dotted[1].endsWith("::") ? dotted[1] : dotted[1].slice(0, -1);
+  }
+  const toHextets = (part: string): number[] | null => {
+    if (part === "") return [];
+    const out: number[] = [];
+    for (const g of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const needed = 8 - tail.length;
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  if (halves.length === 2) {
+    const left = toHextets(halves[0]);
+    const right = toHextets(halves[1]);
+    if (!left || !right || left.length + right.length > needed - 1) return null;
+    return [...left, ...new Array<number>(needed - left.length - right.length).fill(0), ...right, ...tail];
+  }
+  const all = toHextets(text);
+  if (!all || all.length !== needed) return null;
+  return [...all, ...tail];
+}
+
+function isReservedIPv6(h: number[]): boolean {
+  const embeddedV4 = (hi: number, lo: number) => hi * 65536 + lo;
+  const zeroPrefix = (n: number) => h.slice(0, n).every((x) => x === 0);
+  if (zeroPrefix(8)) return true; // :: unspecified
+  if (zeroPrefix(7) && h[7] === 1) return true; // ::1 loopback
+  if (zeroPrefix(5) && h[5] === 0xffff) return isReservedIPv4(embeddedV4(h[6], h[7])); // ::ffff:0:0/96 mapped
+  if (zeroPrefix(6)) return isReservedIPv4(embeddedV4(h[6], h[7])); // ::/96 IPv4-compatible (deprecated)
+  if (h[0] === 0x64 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0)) {
+    return isReservedIPv4(embeddedV4(h[6], h[7])); // 64:ff9b::/96 NAT64
+  }
+  if (h[0] === 0x2002) return isReservedIPv4(embeddedV4(h[1], h[2])); // 2002::/16 6to4
+  if (h[0] === 0x2001 && h[1] === 0) return true; // 2001::/32 Teredo tunnels
+  if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((h[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
+  if ((h[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   return false;
 }
 
@@ -110,12 +157,41 @@ function containsUnsafeControlChars(input: string): boolean {
   return false;
 }
 
-function resolveDeepestExistingRealPath(targetPath: string): string {
+/** True when `rel` (from path.relative) points outside its base: "..", "../x" or another drive. */
+function escapesBase(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+function lexists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Canonical location `targetPath` would be written to. Missing trailing components are
+ * appended to the real path of the deepest existing ancestor. A dangling symlink is
+ * followed to its target (it would create the file there), with loops failing closed.
+ */
+function resolveDeepestExistingRealPath(targetPath: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) {
+    throw new Error(`Sandbox symlink escape violation: too many symlink hops resolving '${targetPath}'`);
+  }
   const abs = resolve(targetPath);
   const trailing: string[] = [];
   let current = abs;
 
   while (!existsSync(current)) {
+    if (lexists(current)) {
+      // Dangling symlink: resolve where it points, then re-append the missing tail.
+      const linkTarget = resolve(dirname(current), readlinkSync(current));
+      return resolveDeepestExistingRealPath(resolve(linkTarget, ...trailing), hops + 1);
+    }
     const parent = dirname(current);
     if (parent === current) {
       return abs;
@@ -163,7 +239,7 @@ export class SandboxEnvironment {
     let allowed = false;
     for (const root of this.policy.allowedRoots) {
       const rel = relative(root, absTarget);
-      if (!rel.startsWith("..") && !isAbsolute(rel)) {
+      if (!escapesBase(rel)) {
         allowed = true;
         break;
       }
@@ -189,7 +265,7 @@ export class SandboxEnvironment {
       for (const root of this.policy.allowedRoots) {
         const realRoot = existsSync(root) ? realpathSync(root) : root;
         const rel = relative(realRoot, realTarget);
-        if (!rel.startsWith("..") && !isAbsolute(rel)) {
+        if (!escapesBase(rel)) {
           allowed = true;
           break;
         }

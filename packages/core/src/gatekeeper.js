@@ -75,6 +75,7 @@ import { AuditLedger,                                                      } fro
 export class GatekeeperMesh {
           grants                               = new Map();
           denyRules                        = new Map();
+                   patternCache                      = new Map();
           actionJournal                                = new Map();
                    ledger             ;
                    nowFn              ;
@@ -501,7 +502,9 @@ export class GatekeeperMesh {
     if (value.includes("\\")) return false;
     const segments = value.split("/");
     for (const seg of segments) {
-      if (seg === ".." || seg === ".") return false;
+      // Empty segments ("a//b", "a/b/") would let "edge/kv//secrets/x" dodge a deny rule
+      // for "edge/kv/secrets/*" while still matching a broader "edge/kv/**" grant.
+      if (seg === "" || seg === ".." || seg === ".") return false;
       if (!allowWildcard && seg.includes("*")) return false;
     }
     return true;
@@ -516,13 +519,20 @@ export class GatekeeperMesh {
       return resource.startsWith(pattern.slice(0, -1));
     }
 
-    // Segment-aware glob matching supporting '*' (single segment) and '**' (any depth)
-    const escaped = pattern
-      .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-      .replace(/\*\*/g, "__DOUBLE_STAR__")
-      .replace(/\*/g, "[^/]*")
-      .replace(/__DOUBLE_STAR__/g, ".*");
-    return new RegExp(`^${escaped}$`).test(resource);
+    // Segment-aware glob matching supporting '*' (single segment) and '**' (any depth).
+    // Compiled regexes are cached per pattern; patterns come from registered grants/rules.
+    let re = this.patternCache.get(pattern);
+    if (!re) {
+      const escaped = pattern
+        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*\*/g, "__DOUBLE_STAR__")
+        .replace(/\*/g, "[^/]*")
+        .replace(/__DOUBLE_STAR__/g, ".*");
+      re = new RegExp(`^${escaped}$`);
+      if (this.patternCache.size >= 4096) this.patternCache.clear();
+      this.patternCache.set(pattern, re);
+    }
+    return re.test(resource);
   }
 
           privilegeSatisfied(granted                     , requested                     )          {

@@ -1,6 +1,6 @@
 {
   "name": "@ceasefire/core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Sovereign capability runtime, Gatekeeper mesh, and two-phase simulation engine",
   "type": "module",
   "main": "src/index.js",

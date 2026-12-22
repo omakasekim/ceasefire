@@ -49,6 +49,11 @@ function normalizeRelPosix(relPath        )         {
   return relPath.split(sep).join(posix.sep).replace(/\\/g, "/");
 }
 
+/** True when `rel` (from path.relative) points outside its base: "..", "../x" or another drive. */
+function escapesBase(rel        )          {
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
 function containsControlChars(input        )          {
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
@@ -72,7 +77,7 @@ export function assertPathConfinement(targetPath        , rootDir        )      
     const resolvedTargetAbs = resolve(normalizedTarget);
     const resolvedRootAbs = resolve(rootDir);
     const relAbs = relative(resolvedRootAbs, resolvedTargetAbs);
-    if (relAbs.startsWith("..") || isAbsolute(relAbs)) {
+    if (escapesBase(relAbs)) {
       throw new Error(`Path traversal escape detected: '${targetPath}' resolves outside '${rootDir}'`);
     }
   }
@@ -81,7 +86,7 @@ export function assertPathConfinement(targetPath        , rootDir        )      
   const resolvedRoot = resolve(rootDir);
   const rel = relative(resolvedRoot, resolvedTarget);
 
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (escapesBase(rel)) {
     throw new Error(`Path traversal escape detected: '${targetPath}' resolves outside '${rootDir}'`);
   }
 }
@@ -379,7 +384,7 @@ async function collectSortedManifest(
         try {
           const resolvedLink = await realpath(fullPath);
           const relFromRoot = relative(realRoot, resolvedLink);
-          if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
+          if (escapesBase(relFromRoot)) {
             errors.push(`Symlink escape detected at '${normalizeRelPosix(relPath)}'`);
           }
         } catch {

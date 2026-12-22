@@ -31,7 +31,7 @@ describe("@ceasefire/cli: End-to-End Subcommands (--json, --sarif, verify, inspe
   it("supports --version, --help, visualize, and bench --json", async () => {
     const ver = await runCli(["--version"]);
     assert.equal(ver.code, 0);
-    assert.equal(ver.stdout.trim(), "ceasefire 0.2.0");
+    assert.equal(ver.stdout.trim(), "ceasefire 0.3.0");
 
     const help = await runCli(["--help"]);
     assert.equal(help.code, 0);
@@ -41,7 +41,7 @@ describe("@ceasefire/cli: End-to-End Subcommands (--json, --sarif, verify, inspe
     const vis = await runCli(["visualize", "--json"]);
     assert.equal(vis.code, 0);
     const visJson = JSON.parse(vis.stdout);
-    assert.equal(visJson.version, "0.2.0");
+    assert.equal(visJson.version, "0.3.0");
     assert.equal(visJson.events.length, 5);
 
     const bench = await runCli(["bench", "--iterations", "50", "--json"]);

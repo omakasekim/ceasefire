@@ -6,7 +6,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Runtime: Node >= 22.6](https://img.shields.io/badge/Runtime-Node_%3E%3D_22.6-green.svg)](package.json)
 [![Architecture: Sovereign Edge](https://img.shields.io/badge/Architecture-Sovereign_Edge-red.svg)](#2-system-architecture)
-[![Tests: 25/25 Passing](https://img.shields.io/badge/Tests-25%2F25_Passing-brightgreen.svg)](#6-sandboxed-adversarial-testing-red-team-vs-blue-team)
+[![Tests: 33/33 Passing](https://img.shields.io/badge/Tests-33%2F33_Passing-brightgreen.svg)](#6-sandboxed-adversarial-testing-red-team-vs-blue-team)
 
 ---
 
@@ -137,6 +137,10 @@ Ceasefire refines the Gatekeeper capability model pioneered in Cloudflare OS. Ra
 1. **Simulated State Fork**: Privileged mutations mint a provisional capability ticket (`prov_<uuid>`) and apply simulated return values to the active context.
 2. **Journaled Action Ledger**: The request is held in an immutable local journal with dependency ordering.
 3. **Batch Human-in-the-Loop Resolution**: The human operator or automated policy verifier reviews the complete chain of proposed actions holistically—approving, rejecting, or editing mutations before live commitment.
+
+Resource identifiers and grant/deny patterns are `/`-separated and may not contain empty segments (`a//b`, a leading or trailing `/`), `.` or `..`, backslashes or control characters; such requests are denied, so `edge/kv//secrets/x` cannot dodge a deny rule on `edge/kv/secrets/*`.
+
+`SandboxEnvironment.validateNetworkEgress` treats IP literals in any spelling as their address: integer, hex, octal and short IPv4 forms (`2130706433`, `0x7f.1`, `127.1`), trailing-dot names (`localhost.`), and IPv6 including IPv4-mapped (`::ffff:7f00:1`, the form WHATWG `URL` produces), IPv4-compatible, NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) and Teredo addresses. Loopback, RFC 1918, CGNAT, link-local/IMDS, benchmarking, multicast and reserved ranges are blocked, and unparseable IPv6 literals fail closed. It checks literals only; it does not resolve DNS names. `validateRealPath` follows dangling symlinks to where a write would land, so a link inside a root that points outside it is rejected.
 
 ### Deep Dive 3: Deterministic Bot Scoring & CDN Flap Hysteresis
 
@@ -378,7 +382,7 @@ Ceasefire enforces the following architectural invariants:
 
 ### Dependency audit
 
-As of 0.1.1 (2026-11-08), `npm audit` reports no known vulnerabilities. The `glob` and `minimatch` versions that `@electron/asar` pulls in are pinned to patched releases with npm overrides. See [`CHANGELOG.md`](CHANGELOG.md).
+As of 0.3.0 (2026-12-22), `npm audit` reports no known vulnerabilities. `@electron/asar` is 4.3.4, and the `glob` (14.0.9) and `minimatch` (11.0.21) versions it pulls in are pinned to patched releases with npm overrides. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

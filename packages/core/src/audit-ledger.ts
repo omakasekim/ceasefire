@@ -36,24 +36,69 @@ export interface LedgerVerificationResult {
 /**
  * Deterministic canonical JSON serializer with recursively sorted keys.
  * Guarantees byte-identical output across runtimes and operating systems.
+ * Follows JSON.stringify semantics for values JSON cannot hold: `toJSON()` is honoured
+ * (Dates become ISO strings), undefined / functions / symbols are dropped from objects
+ * and become `null` inside arrays.
  */
 export function canonicalJson(value: unknown): string {
+  return canonicalJsonValue(value) ?? "null";
+}
+
+function canonicalJsonValue(input: unknown): string | undefined {
+  let value = input;
+  if (value !== null && typeof value === "object" && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    value = (value as { toJSON: () => unknown }).toJSON();
+  }
+  if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+    return undefined;
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+    return "[" + value.map((item) => canonicalJsonValue(item) ?? "null").join(",") + "]";
   }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).sort();
   const pairs: string[] = [];
   for (const key of keys) {
-    const v = obj[key];
+    const v = canonicalJsonValue(obj[key]);
     if (v !== undefined) {
-      pairs.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+      pairs.push(`${JSON.stringify(key)}:${v}`);
     }
   }
   return "{" + pairs.join(",") + "}";
+}
+
+/**
+ * SHA-256 over canonicalJson({ seq, timestampMs, eventType, actor, payload, prevHash }),
+ * built by concatenation (keys in sorted order) around an already-canonical payload so
+ * append() serializes the payload once instead of three times.
+ */
+function hashEntryPreimage(
+  seq: number,
+  timestampMs: number,
+  eventType: AuditEventType,
+  actor: string,
+  payloadJson: string,
+  prevHash: string
+): string {
+  const fields: Array<[string, string | undefined]> = [
+    ["actor", canonicalJsonValue(actor)],
+    ["eventType", canonicalJsonValue(eventType)],
+    ["payload", payloadJson],
+    ["prevHash", canonicalJsonValue(prevHash)],
+    ["seq", canonicalJsonValue(seq)],
+    ["timestampMs", canonicalJsonValue(timestampMs)],
+  ];
+  const preimage =
+    "{" +
+    fields
+      .filter((f): f is [string, string] => f[1] !== undefined)
+      .map(([k, v]) => `"${k}":${v}`)
+      .join(",") +
+    "}";
+  return createHash("sha256").update(preimage).digest("hex");
 }
 
 function computeEntryHash(
@@ -64,15 +109,7 @@ function computeEntryHash(
   payload: Record<string, unknown>,
   prevHash: string
 ): string {
-  const preimage = canonicalJson({
-    seq,
-    timestampMs,
-    eventType,
-    actor,
-    payload,
-    prevHash,
-  });
-  return createHash("sha256").update(preimage).digest("hex");
+  return hashEntryPreimage(seq, timestampMs, eventType, actor, canonicalJson(payload), prevHash);
 }
 
 function computeEntryHmac(entryHash: string, secret: string): string {
@@ -98,8 +135,10 @@ export class AuditLedger {
   ): AuditLedgerEntry {
     const seq = this.entries.length;
     const prevHash = seq === 0 ? GENESIS_HASH : this.entries[seq - 1].entryHash;
-    const clonedPayload = JSON.parse(canonicalJson(payload)) as Record<string, unknown>;
-    const entryHash = computeEntryHash(seq, timestampMs, eventType, actor, clonedPayload, prevHash);
+    const payloadJson = canonicalJson(payload);
+    const clonedPayload = JSON.parse(payloadJson) as Record<string, unknown>;
+    // canonicalJson is idempotent on its own output, so hashing payloadJson equals hashing clonedPayload
+    const entryHash = hashEntryPreimage(seq, timestampMs, eventType, actor, payloadJson, prevHash);
 
     const entry: AuditLedgerEntry = {
       seq,
@@ -116,7 +155,7 @@ export class AuditLedger {
     }
 
     this.entries.push(entry);
-    return { ...entry, payload: JSON.parse(canonicalJson(entry.payload)) as Record<string, unknown> };
+    return { ...entry, payload: JSON.parse(payloadJson) as Record<string, unknown> };
   }
 
   public getEntries(): AuditLedgerEntry[] {

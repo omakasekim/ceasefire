@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.0] - 2026-12-22
+
+Security
+
+- `@ceasefire/core` `isPrivateOrReservedHost` / `validateNetworkEgress`: loopback and private targets got through the SSRF guard when spelled differently. `::ffff:7f00:1` (the form `new URL("http://[::ffff:127.0.0.1]/").hostname` produces), `0:0:0:0:0:0:0:1`, `::127.0.0.1`, `64:ff9b::7f00:1`, `2002:7f00:1::`, `127.1`, `0x7f.1`, `localhost.` and `127.0.0.1.` were all classified public. Hosts are now parsed as real IPv4 (inet_aton forms) and IPv6 (any spelling, zone IDs, embedded IPv4) addresses. Benchmarking (198.18.0.0/15), IETF (192.0.0.0/24), multicast/reserved/broadcast (224.0.0.0/3), site-local, multicast and Teredo IPv6 are now blocked too, and unparseable IPv6 literals fail closed.
+- `@ceasefire/core` `validateRealPath`: a dangling symlink inside a root that pointed outside it passed (`existsSync` is false for a dangling link, so the link name was treated as a new file inside the root, and a write would create the file outside). Dangling links are now followed to their target, with symlink loops failing closed after 40 hops.
+- `@ceasefire/core` `GatekeeperMesh`: empty path segments let requests dodge explicit deny rules. With a grant on `edge/kv/**` and a deny on `edge/kv/secrets/*`, `edge/kv//secrets/token` was allowed; `edge/kv/root/` likewise slipped past an exact deny on `edge/kv/root`. Resources and patterns with empty segments (`a//b`, leading or trailing `/`) are now rejected. This is fail-closed: identifiers of that shape that used to be accepted are now denied.
+- Dependencies: `@electron/asar` 4.3.1 -> 4.3.4; npm overrides move to `glob` 14.0.9 and `minimatch` 11.0.21 (from 14.0.4 / 11.0.5, flagged by GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4, GHSA-hqmv-qgp3-jx75). `npm audit`: 2 (1 high, 1 moderate) -> 0.
+
+Fixed
+
+- `canonicalJson` broke on values `JSON.stringify` handles: `[1, undefined]` produced the invalid `[1,]` (so `AuditLedger.append` threw), and a `Date` serialized as `{}` (its timestamp silently dropped from the hash). It now follows `JSON.stringify` semantics (`toJSON()`, `null` for undefined/functions in arrays, dropped in objects). Ledgers written by 0.2.0 verify unchanged, since stored payloads were already plain JSON.
+- Sandbox root checks and ASAR path confinement treated any name starting with `..` (for example `..cache/x` or an archive entry `..config/app.json`) as an escape. Only `..` itself and `../` prefixes count now.
+
+Performance
+
+- `GatekeeperMesh` caches compiled glob regexes per pattern: `checkAccess` against 50 `**` glob grants 27.7 us -> 3.8 us per call. The bundled `ceasefire bench` `core.gatekeeper.checkAccess` goes from 4.6 us to 3.4 us.
+- `AuditLedger.append` serializes the payload once instead of three times (the preimage is built around the canonical payload string, byte-identical to before): 7.3 us -> 4.4 us per HMAC-tagged append.
+
+Tests
+
+- 25 -> 33 tests, including byte-level checks that ledger hashes match `canonicalJson` of the entry fields.
+
+All packages (`@ceasefire/cli`, `@ceasefire/core`, `@ceasefire/defender`, `@ceasefire/waf`) move to `0.3.0` together.
+
 ## [0.2.0] - 2026-11-21
 
 Added
