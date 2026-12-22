@@ -1,6 +1,6 @@
 {
   "name": "@ceasefire/defender",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Atomic ASAR extraction, Electron fuse verification, and REA-backed AST defensive auditor",
   "type": "module",
   "main": "src/index.js",

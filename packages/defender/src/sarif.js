@@ -47,7 +47,7 @@ function severityToSarifLevel(severity        )                               {
  */
 export function toSarifReport(
   report                          ,
-  toolVersion = "0.3.0"
+  toolVersion = "0.3.1"
 )           {
   const rulesById = new Map                   ();
   const results                = [];

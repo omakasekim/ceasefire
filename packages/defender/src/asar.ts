@@ -49,6 +49,16 @@ function normalizeRelPosix(relPath: string): string {
   return relPath.split(sep).join(posix.sep).replace(/\\/g, "/");
 }
 
+/**
+ * Locale-independent ordering used for manifests and Merkle leaves: plain
+ * comparison of each path's UTF-8 bytes (no Unicode normalization, no case
+ * folding). The old `localeCompare` order depended on the host's ICU default
+ * locale, so the same manifest could hash to different roots on different machines.
+ */
+export function compareUtf8(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, "utf-8"), Buffer.from(b, "utf-8"));
+}
+
 /** True when `rel` (from path.relative) points outside its base: "..", "../x" or another drive. */
 function escapesBase(rel: string): boolean {
   return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
@@ -92,7 +102,8 @@ export function assertPathConfinement(targetPath: string, rootDir: string): void
 }
 
 /**
- * Computes a deterministic, domain-separated SHA-256 Merkle root over a sorted ASAR manifest.
+ * Computes a deterministic, domain-separated SHA-256 Merkle root over an ASAR manifest.
+ * Leaves are ordered by the UTF-8 bytes of their POSIX paths (see `compareUtf8`).
  */
 export function computeMerkleRoot(manifest: AsarMemberManifest[]): string {
   if (manifest.length === 0) {
@@ -100,7 +111,7 @@ export function computeMerkleRoot(manifest: AsarMemberManifest[]): string {
   }
 
   const sorted = [...manifest].sort((a, b) =>
-    normalizeRelPosix(a.path).localeCompare(normalizeRelPosix(b.path))
+    compareUtf8(normalizeRelPosix(a.path), normalizeRelPosix(b.path))
   );
 
   let layer: Buffer[] = sorted.map((entry) => {
@@ -371,7 +382,7 @@ async function collectSortedManifest(
 
   async function walk(dir: string, relPrefix = "") {
     const entries = await readdir(dir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => compareUtf8(a.name, b.name));
 
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
@@ -416,7 +427,7 @@ async function collectSortedManifest(
     errors.push(`Manifest scan failure: ${(err as Error).message}`);
   }
 
-  manifest.sort((a, b) => a.path.localeCompare(b.path));
+  manifest.sort((a, b) => compareUtf8(a.path, b.path));
   return { manifest, totalBytes, errors };
 }
 

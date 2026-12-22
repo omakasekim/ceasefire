@@ -16,8 +16,8 @@ import {
 } from "../src/index.js";
 
 describe("@ceasefire/core: GatekeeperMesh, AuditLedger, and SandboxEnvironment", () => {
-  it("exports version 0.3.0 and deterministic canonicalJson", () => {
-    assert.equal(CEASEFIRE_VERSION, "0.3.0");
+  it("exports version 0.3.1 and deterministic canonicalJson", () => {
+    assert.equal(CEASEFIRE_VERSION, "0.3.1");
     const a = canonicalJson({ z: 1, a: { d: 4, b: [3, { y: 2, x: 1 }] } });
     const b = canonicalJson({ a: { b: [3, { x: 1, y: 2 }], d: 4 }, z: 1 });
     assert.equal(a, b);

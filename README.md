@@ -364,6 +364,8 @@ node packages/cli/dist/cli.mjs bench --iterations 500 --json
 Additional `verify` modes:
 - `ceasefire verify --asar <archive.asar> [--json]` — pre-extraction Chromium Pickle header confinement & bounds check.
 - `ceasefire verify --input <dir> --manifest <manifest.json> [--json]` — re-hashes extracted files and verifies SHA-256 Merkle root parity.
+
+Manifests and Merkle leaves are ordered by the UTF-8 bytes of each POSIX path (no locale collation, case folding or Unicode normalization), so the same files give the same root on every machine. Roots recorded before 0.3.1 for manifests with uppercase or non-ASCII paths must be recomputed; pure-ASCII lowercase manifests keep their roots.
 - `ceasefire verify --ledger <ledger.json> [--hmac-secret <secret>] [--json]` — verifies Gatekeeper hash-chained audit ledger continuity and optional HMAC-SHA256 tags.
 
 ---

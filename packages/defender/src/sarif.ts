@@ -47,7 +47,7 @@ function severityToSarifLevel(severity: string): "error" | "warning" | "note" {
  */
 export function toSarifReport(
   report: DefenseAttestationReport,
-  toolVersion = "0.3.0"
+  toolVersion = "0.3.1"
 ): SarifLog {
   const rulesById = new Map<string, SarifRule>();
   const results: SarifResult[] = [];

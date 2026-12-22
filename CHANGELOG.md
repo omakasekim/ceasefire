@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1] - 2026-12-22
+
+Fixed
+
+- `@ceasefire/defender` `computeMerkleRoot` and the manifest scan behind `extractAsarArchive` / `verifyManifest` sorted paths with `localeCompare`, which follows the host's ICU default locale. The same manifest could give different roots on different machines, breaking INV-05: with `a.js`, `ä.js`, `z.js` an `en_US` host and an `sv_SE` host produced different roots, and mixed-case paths were affected the same way. Paths are now ordered by their UTF-8 bytes (`compareUtf8`, exported; no normalization or case folding). The AST scan walk in `analyzeUnpackedAst` uses the same order.
+- Root change: only manifests containing uppercase, non-ASCII or other paths whose collation order differs from byte order get a new root. Pure-ASCII lowercase manifests keep their 0.3.0 roots (pinned by a test). There is no separate manifest format version field; the leaf and node hash layout is unchanged.
+
+Tests
+
+- 33 -> 36 tests: byte-order check against an independent reference Merkle implementation, a cross-locale check that spawns Node under `en_US`, `sv_SE` and `tr_TR`, and a pinned 0.3.0 root for an ASCII-lowercase manifest.
+
+All packages move to `0.3.1` together.
+
 ## [0.3.0] - 2026-12-22
 
 Security

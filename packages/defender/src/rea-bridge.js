@@ -1,5 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join, relative, posix, sep } from "node:path";
+import { compareUtf8 } from "./asar.js";
 
                                         
                   
@@ -128,7 +129,7 @@ export async function analyzeUnpackedAst(
 
   async function walk(dir        ) {
     const entries = await readdir(dir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => compareUtf8(a.name, b.name));
 
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
