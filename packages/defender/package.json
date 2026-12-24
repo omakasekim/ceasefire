@@ -1,6 +1,6 @@
 {
   "name": "@ceasefire/defender",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Atomic ASAR extraction, Electron fuse verification, and source pattern auditor",
   "type": "module",
   "main": "src/index.js",
