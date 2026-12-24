@@ -29,6 +29,7 @@ export interface HysteresisSnapshot<T> {
 export class HysteresisTracker<T> {
   private effectiveValue: T;
   private pendingCandidate: T | null = null;
+  // 0 means that nothing is pending; `null` may itself be an observed value.
   private streak = 0;
   private transitionCount = 0;
   private suppressedCount = 0;
@@ -51,7 +52,7 @@ export class HysteresisTracker<T> {
   }
 
   public observe(observedValue: T): HysteresisResult<T> {
-    if (observedValue === this.effectiveValue) {
+    if (Object.is(observedValue, this.effectiveValue)) {
       this.pendingCandidate = null;
       this.streak = 0;
       return {
@@ -62,7 +63,7 @@ export class HysteresisTracker<T> {
       };
     }
 
-    if (this.pendingCandidate === observedValue) {
+    if (this.streak > 0 && Object.is(this.pendingCandidate, observedValue)) {
       this.streak++;
     } else {
       this.pendingCandidate = observedValue;
@@ -72,13 +73,15 @@ export class HysteresisTracker<T> {
     const requiredTicks = observedValue ? this.config.restockConfirmTicks : this.config.outOfStockConfirmTicks;
 
     if (this.streak >= requiredTicks) {
+      const confirmedStreak = this.streak;
       this.effectiveValue = observedValue;
       this.pendingCandidate = null;
+      this.streak = 0;
       this.transitionCount++;
       return {
         currentEffectiveValue: this.effectiveValue,
         rawObservedValue: observedValue,
-        confirmedStreak: this.streak,
+        confirmedStreak,
         isFlapSuppressed: false,
       };
     }

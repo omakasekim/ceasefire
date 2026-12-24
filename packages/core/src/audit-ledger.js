@@ -188,11 +188,14 @@ export class AuditLedger {
 
 /**
  * Independently verifies a hash-chained audit ledger for continuity, digest integrity,
- * sequence monotonicity, and optional constant-time HMAC-SHA256 authenticity.
+ * sequence monotonicity, and optional constant-time HMAC-SHA256 authenticity. Entries cut
+ * off at the end leave a valid shorter chain; only `expectedHeadHash`, kept elsewhere,
+ * reveals that.
  */
 export function verifyLedger(
   entries                    ,
-  hmacSecret         
+  hmacSecret         ,
+  expectedHeadHash         
 )                           {
   const errors           = [];
 
@@ -229,7 +232,7 @@ export function verifyLedger(
       entry.timestampMs,
       entry.eventType,
       entry.actor,
-      entry.payload ?? {},
+      entry.payload === undefined ? {} : entry.payload,
       entry.prevHash
     );
 
@@ -257,6 +260,10 @@ export function verifyLedger(
     }
 
     expectedPrevHash = typeof entry.entryHash === "string" ? entry.entryHash : expectedPrevHash;
+  }
+
+  if (expectedHeadHash !== undefined && expectedHeadHash !== expectedPrevHash) {
+    errors.push(`Ledger head is ${expectedPrevHash}, expected ${expectedHeadHash}: entries are missing or were added`);
   }
 
   return {

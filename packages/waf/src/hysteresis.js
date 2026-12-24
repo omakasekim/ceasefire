@@ -29,6 +29,7 @@
 export class HysteresisTracker    {
           effectiveValue   ;
           pendingCandidate           = null;
+  // 0 means that nothing is pending; `null` may itself be an observed value.
           streak = 0;
           transitionCount = 0;
           suppressedCount = 0;
@@ -51,7 +52,7 @@ export class HysteresisTracker    {
   }
 
          observe(observedValue   )                      {
-    if (observedValue === this.effectiveValue) {
+    if (Object.is(observedValue, this.effectiveValue)) {
       this.pendingCandidate = null;
       this.streak = 0;
       return {
@@ -62,7 +63,7 @@ export class HysteresisTracker    {
       };
     }
 
-    if (this.pendingCandidate === observedValue) {
+    if (this.streak > 0 && Object.is(this.pendingCandidate, observedValue)) {
       this.streak++;
     } else {
       this.pendingCandidate = observedValue;
@@ -72,13 +73,15 @@ export class HysteresisTracker    {
     const requiredTicks = observedValue ? this.config.restockConfirmTicks : this.config.outOfStockConfirmTicks;
 
     if (this.streak >= requiredTicks) {
+      const confirmedStreak = this.streak;
       this.effectiveValue = observedValue;
       this.pendingCandidate = null;
+      this.streak = 0;
       this.transitionCount++;
       return {
         currentEffectiveValue: this.effectiveValue,
         rawObservedValue: observedValue,
-        confirmedStreak: this.streak,
+        confirmedStreak,
         isFlapSuppressed: false,
       };
     }

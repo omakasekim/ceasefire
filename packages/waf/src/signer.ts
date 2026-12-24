@@ -85,7 +85,7 @@ export function verifySignature(
     return { valid: false, reason: "Invalid timestamp in signature header" };
   }
 
-  if (Math.abs(nowMs - timestampMs) > toleranceSec * 1000) {
+  if (!(Math.abs(nowMs - timestampMs) <= toleranceSec * 1000)) {
     return { valid: false, reason: "Signature timestamp outside replay tolerance window" };
   }
 

@@ -1,3 +1,6 @@
+import { isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
+import { compareUtf8 } from "./asar.js";
 import type { DefenseAttestationReport } from "./auditor.js";
 
 export interface SarifRule {
@@ -14,7 +17,7 @@ export interface SarifResult {
   locations: Array<{
     physicalLocation: {
       artifactLocation: { uri: string };
-      region?: { startLine: number };
+      region?: { startLine: number; startColumn?: number };
     };
   }>;
 }
@@ -39,6 +42,12 @@ function severityToSarifLevel(severity: string): "error" | "warning" | "note" {
   if (severity === "CRITICAL" || severity === "HIGH") return "error";
   if (severity === "MEDIUM") return "warning";
   return "note";
+}
+
+/** SARIF wants a URI, so blanks, `#` and `%` in a file name must be encoded. */
+function toUri(path: string): string {
+  if (isAbsolute(path)) return pathToFileURL(path).href;
+  return path.split("/").map(encodeURIComponent).join("/");
 }
 
 /**
@@ -74,8 +83,8 @@ export function toSarifReport(
       locations: [
         {
           physicalLocation: {
-            artifactLocation: { uri: alert.file.replace(/\\/g, "/") },
-            ...(alert.line !== undefined ? { region: { startLine: alert.line } } : {}),
+            artifactLocation: { uri: toUri(alert.file) },
+            ...(alert.line !== undefined ? { region: { startLine: alert.line, ...(alert.column ? { startColumn: alert.column } : {}) } } : {}),
           },
         },
       ],
@@ -100,7 +109,7 @@ export function toSarifReport(
           {
             physicalLocation: {
               artifactLocation: {
-                uri: (report.fuseReport.binaryPath ?? report.targetPath).replace(/\\/g, "/"),
+                uri: toUri(report.fuseReport.binaryPath ?? report.targetPath),
               },
             },
           },
@@ -126,7 +135,7 @@ export function toSarifReport(
         locations: [
           {
             physicalLocation: {
-              artifactLocation: { uri: report.targetPath.replace(/\\/g, "/") },
+              artifactLocation: { uri: toUri(report.targetPath) },
             },
           },
         ],
@@ -134,7 +143,29 @@ export function toSarifReport(
     }
   }
 
-  const rules = Array.from(rulesById.values()).sort((a, b) => a.id.localeCompare(b.id));
+  // Every other reason for a BLOCK, so that no failed audit gives an empty result list.
+  const covered = new Set([
+    ...(report.fuseReport?.violations ?? []),
+    ...(report.headerIntegrity?.violations ?? []),
+  ]);
+  for (const reason of report.blockingReasons) {
+    if (covered.has(reason) || reason.startsWith("[")) continue;
+    const ruleId = "CF-AUDIT-001";
+    rulesById.set(ruleId, {
+      id: ruleId,
+      name: "AUDIT_BLOCKED",
+      shortDescription: { text: "The audit could not pass the target." },
+      defaultConfiguration: { level: "error" },
+    });
+    results.push({
+      ruleId,
+      level: "error",
+      message: { text: reason },
+      locations: [{ physicalLocation: { artifactLocation: { uri: toUri(report.targetPath) } } }],
+    });
+  }
+
+  const rules = Array.from(rulesById.values()).sort((a, b) => compareUtf8(a.id, b.id));
 
   return {
     $schema:

@@ -125,9 +125,7 @@ export class RollingZScoreMonitor {
       m2 += delta * delta2;
     }
     const variance = m2 / samples.length;
-    return {
-      mean: Number(mean.toFixed(6)),
-      stdDev: Number(Math.sqrt(Math.max(0, variance)).toFixed(6)),
-    };
+    // Not rounded: rounding made the deviation of small values zero and every sample an anomaly.
+    return { mean, stdDev: Math.sqrt(Math.max(0, variance)) };
   }
 }

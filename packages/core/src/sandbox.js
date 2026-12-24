@@ -1,5 +1,6 @@
 import { realpathSync, existsSync, lstatSync, readlinkSync } from "node:fs";
 import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
+import { domainToASCII } from "node:url";
 
                                 
                          
@@ -10,17 +11,27 @@ import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
                         
  
 
+/** Variables that make a loader, a shell or an interpreter run or trust something else. */
 const DANGEROUS_ENV_KEYS = new Set([
   "ELECTRON_RUN_AS_NODE",
   "ELECTRON_NO_ASAR",
   "NODE_OPTIONS",
+  "NODE_PATH",
   "NODE_EXTRA_CA_CERTS",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "DYLD_INSERT_LIBRARIES",
-  "DYLD_LIBRARY_PATH",
-  "DYLD_FRAMEWORK_PATH",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_REPL_EXTERNAL_MODULE",
+  "BASH_ENV",
+  "ENV",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "PYTHONSTARTUP",
+  "PERL5LIB",
+  "PERL5OPT",
+  "RUBYLIB",
+  "RUBYOPT",
+  "JAVA_TOOL_OPTIONS",
 ]);
+const DANGEROUS_ENV_PREFIXES = ["LD_", "DYLD_", "BASH_FUNC_"];
 
 /**
  * Checks whether a hostname or IP literal resolves to loopback, private RFC1918,
@@ -45,6 +56,13 @@ export function isPrivateOrReservedHost(rawHost        )          {
     const hextets = parseIPv6(host.replace(/%.*$/, ""));
     return hextets === null ? true : isReservedIPv6(hextets);
   }
+
+  if (host.includes("%")) return true; // a URL parser would decode "127%2e0.0.1"
+
+  // Connecting turns full-width digits and ideographic dots into ordinary ones first.
+  const ascii = /^[\x21-\x7e]+$/.test(host) ? host : domainToASCII(host).replace(/\.+$/, "");
+  if (!ascii) return true;
+  if (ascii !== host) return isPrivateOrReservedHost(ascii);
 
   const v4 = parseIPv4Loose(host);
   if (v4 === undefined) return false; // ordinary DNS name
@@ -89,6 +107,9 @@ function isReservedIPv4(ip        )          {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (documentation)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (documentation)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (documentation)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
   if (a >= 224) return true; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, broadcast
   return false;
@@ -134,12 +155,17 @@ function isReservedIPv6(h          )          {
   if (zeroPrefix(8)) return true; // :: unspecified
   if (zeroPrefix(7) && h[7] === 1) return true; // ::1 loopback
   if (zeroPrefix(5) && h[5] === 0xffff) return isReservedIPv4(embeddedV4(h[6], h[7])); // ::ffff:0:0/96 mapped
+  if (zeroPrefix(4) && h[4] === 0xffff && h[5] === 0) return isReservedIPv4(embeddedV4(h[6], h[7])); // ::ffff:0:0:0/96 translated
   if (zeroPrefix(6)) return isReservedIPv4(embeddedV4(h[6], h[7])); // ::/96 IPv4-compatible (deprecated)
   if (h[0] === 0x64 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0)) {
     return isReservedIPv4(embeddedV4(h[6], h[7])); // 64:ff9b::/96 NAT64
   }
   if (h[0] === 0x2002) return isReservedIPv4(embeddedV4(h[1], h[2])); // 2002::/16 6to4
-  if (h[0] === 0x2001 && h[1] === 0) return true; // 2001::/32 Teredo tunnels
+  if (h[0] === 0x2001 && h[1] < 0x200) return true; // 2001::/23 Teredo and other protocol assignments
+  if (h[0] === 0x64 && h[1] === 0xff9b && h[2] === 1) return true; // 64:ff9b:1::/48 local NAT64
+  if (h[0] === 0x100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true; // 100::/64 discard
+  if (h[0] === 0x2001 && h[1] === 0xdb8) return true; // 2001:db8::/32 documentation
+  if (h[0] === 0x3fff && h[1] < 0x1000) return true; // 3fff::/20 documentation
   if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
   if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((h[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
@@ -335,7 +361,8 @@ export class SandboxEnvironment {
     const sanitized                         = {};
     for (const [key, value] of Object.entries(env)) {
       if (value === undefined) continue;
-      if (DANGEROUS_ENV_KEYS.has(key.toUpperCase())) continue;
+      const upper = key.toUpperCase();
+      if (DANGEROUS_ENV_KEYS.has(upper) || DANGEROUS_ENV_PREFIXES.some((p) => upper.startsWith(p))) continue;
       if (allowSet && !allowSet.has(key)) continue;
       if (containsUnsafeControlChars(key) || value.includes("\0")) continue;
       sanitized[key] = value;

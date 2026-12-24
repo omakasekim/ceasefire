@@ -157,7 +157,7 @@ describe("@ceasefire/defender: ASAR Integrity, Merkle Manifests, Fuses, AST Rule
       assert.equal(weakReport.violations.length, 2);
 
       const truncatedPath = join(workDir, "truncated.bin");
-      await writeFile(truncatedPath, Buffer.from("dL7nAb\x0101"));
+      await writeFile(truncatedPath, buildFuseWirePayload().subarray(0, 32 + 2 + 2));
       const truncReport = await inspectElectronFuses(truncatedPath);
       assert.equal(truncReport.fusesFound, true);
       assert.equal(truncReport.allSecurityCriticalPassing, false);
@@ -181,7 +181,7 @@ describe("@ceasefire/defender: ASAR Integrity, Merkle Manifests, Fuses, AST Rule
         ].join("\n")
       );
 
-      const ast = await analyzeUnpackedAst(workDir, { relativePaths: true });
+      const ast = await analyzeUnpackedAst(workDir, { relativePaths: true, honorIgnoreComments: true });
       const ruleIds = new Set(ast.alerts.map((a) => a.ruleId));
       assert.ok(ruleIds.has("CF-ELEC-003"));
       assert.ok(ruleIds.has("CF-ELEC-004"));

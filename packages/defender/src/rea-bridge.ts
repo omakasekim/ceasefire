@@ -6,6 +6,7 @@ export interface AstVulnerabilityAlert {
   ruleId?: string;
   file: string;
   line?: number;
+  column?: number;
   severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
   category: "ELECTRON_MISCONFIG" | "IPC_EXPOSURE" | "REMOTE_CODE_EXEC" | "PROTOTYPE_POLLUTION";
   description: string;
@@ -18,10 +19,19 @@ export interface AstAnalysisSummary {
   alerts: AstVulnerabilityAlert[];
   securityScore: number; // 0 - 100
   ruleCounts?: Record<string, number>;
+  /** Folders that were not read, such as `node_modules`; they may hold anything. */
+  skippedDirectories?: string[];
 }
 
 export interface AstAnalysisOptions {
   relativePaths?: boolean;
+  /** Also reads `node_modules`. */
+  includeDependencies?: boolean;
+  /**
+   * Honours `// ceasefire:ignore`. Only for your own sources: in an application from
+   * someone else the comment would let the audited code silence the audit.
+   */
+  honorIgnoreComments?: boolean;
 }
 
 interface StaticRule {
@@ -38,35 +48,35 @@ const STATIC_RULES: StaticRule[] = [
     ruleId: "CF-ELEC-001",
     severity: "CRITICAL",
     category: "ELECTRON_MISCONFIG",
-    pattern: /nodeIntegration\s*:\s*true/i,
+    pattern: /nodeIntegration["']?\s*:\s*(?:true\b|!0)/i,
     description: "nodeIntegration is explicitly enabled; renderer has direct OS access.",
   },
   {
     ruleId: "CF-ELEC-002",
     severity: "CRITICAL",
     category: "ELECTRON_MISCONFIG",
-    pattern: /contextIsolation\s*:\s*false/i,
+    pattern: /contextIsolation["']?\s*:\s*(?:false\b|!1)/i,
     description: "contextIsolation is disabled; prototype pollution can bridge renderer to preload.",
   },
   {
     ruleId: "CF-ELEC-003",
     severity: "CRITICAL",
     category: "ELECTRON_MISCONFIG",
-    pattern: /webSecurity\s*:\s*false/i,
+    pattern: /webSecurity["']?\s*:\s*(?:false\b|!1)/i,
     description: "webSecurity is disabled; same-origin policy enforcement is bypassed.",
   },
   {
     ruleId: "CF-ELEC-004",
     severity: "HIGH",
     category: "ELECTRON_MISCONFIG",
-    pattern: /\bsandbox\s*:\s*false/i,
+    pattern: /\bsandbox["']?\s*:\s*(?:false\b|!1)/i,
     description: "Chromium renderer OS sandbox is explicitly disabled.",
   },
   {
     ruleId: "CF-ELEC-005",
     severity: "HIGH",
     category: "ELECTRON_MISCONFIG",
-    pattern: /(?:allowRunningInsecureContent|enableRemoteModule)\s*:\s*true/i,
+    pattern: /(?:allowRunningInsecureContent|enableRemoteModule)["']?\s*:\s*(?:true\b|!0)/i,
     description: "Deprecated insecure Electron webPreference (allowRunningInsecureContent / enableRemoteModule) enabled.",
   },
   {
@@ -88,7 +98,7 @@ const STATIC_RULES: StaticRule[] = [
     ruleId: "CF-RCE-002",
     severity: "HIGH",
     category: "REMOTE_CODE_EXEC",
-    pattern: /(?:child_process["']\s*\)\s*\.\s*(?:exec|execSync)\s*\(|\bshell\s*:\s*true\b)/i,
+    pattern: /(?:child_process["']\s*\)\s*\.\s*(?:exec|execSync)\s*\(|\bshell["']?\s*:\s*(?:true\b|!0))/i,
     description: "Shell-invoking child_process sink detected; vulnerable to command injection.",
     allowIgnoreComment: true,
   },
@@ -103,21 +113,33 @@ const STATIC_RULES: StaticRule[] = [
     ruleId: "CF-IPC-002",
     severity: "CRITICAL",
     category: "IPC_EXPOSURE",
-    pattern: /contextBridge\.exposeInMainWorld\s*\([^)]*(?:\bipcRenderer\b|\brequire\b)/i,
+    pattern: /contextBridge\.exposeInMainWorld\s*\([^)]{0,2000}?(?:\bipcRenderer\b|\brequire\b)/i,
     description: "contextBridge exposes raw ipcRenderer or require directly into renderer global scope.",
   },
   {
     ruleId: "CF-PROTO-001",
     severity: "HIGH",
     category: "PROTOTYPE_POLLUTION",
-    pattern: /(?:__proto__\s*[:=]|constructor\s*\[\s*["']prototype["']\s*\]|Object\.prototype\s*\[[^\]]+\]\s*=)/i,
+    pattern: /(?:__proto__["']?\s*(?::|=(?!=))|constructor\s*\[\s*["']prototype["']\s*\]|Object\.prototype\s*\[[^\]]{1,200}\]\s*=(?!=))/i,
     description: "Direct prototype mutation or __proto__ sink detected; potential prototype pollution vector.",
     allowIgnoreComment: true,
   },
 ];
 
+const MAX_SNIPPET_CHARS = 160;
+
+/** The line around a finding; a minified bundle is one line of megabytes. */
+function snippetAround(line: string, at: number): string {
+  const text = line.trim();
+  if (text.length <= MAX_SNIPPET_CHARS) return text;
+  const start = Math.max(0, at - 40);
+  return `${start > 0 ? "..." : ""}${line.slice(start, start + MAX_SNIPPET_CHARS).trim()}...`;
+}
+
 /**
- * REA-inspired deterministic static security scanner for extracted JavaScript / TypeScript / HTML modules.
+ * Searches JavaScript, TypeScript and HTML files line by line for the patterns above.
+ * It does not parse the code: a setting that is split over lines, computed or hidden
+ * in a string is not found, and one in a comment is reported.
  */
 export async function analyzeUnpackedAst(
   extractedDir: string,
@@ -125,6 +147,7 @@ export async function analyzeUnpackedAst(
 ): Promise<AstAnalysisSummary> {
   const alerts: AstVulnerabilityAlert[] = [];
   const ruleCounts: Record<string, number> = {};
+  const skippedDirectories: string[] = [];
   let scannedFiles = 0;
 
   async function walk(dir: string) {
@@ -134,10 +157,12 @@ export async function analyzeUnpackedAst(
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name !== "node_modules" && !entry.name.startsWith(".")) {
+        if (entry.name === ".git" || (entry.name === "node_modules" && !options.includeDependencies)) {
+          skippedDirectories.push(relative(extractedDir, fullPath).split(sep).join(posix.sep));
+        } else {
           await walk(fullPath);
         }
-      } else if (entry.isFile() && /\.(js|cjs|mjs|ts|html)$/i.test(entry.name)) {
+      } else if (entry.isFile() && /\.(?:[cm]?[jt]sx?|html?)$/i.test(entry.name)) {
         scannedFiles++;
         const content = await readFile(fullPath, "utf-8");
         const lines = content.split("\n");
@@ -150,19 +175,25 @@ export async function analyzeUnpackedAst(
           const lineNum = i + 1;
 
           for (const rule of STATIC_RULES) {
-            if (rule.allowIgnoreComment && line.includes("// ceasefire:ignore")) {
+            if (
+              options.honorIgnoreComments &&
+              rule.allowIgnoreComment &&
+              line.includes("// ceasefire:ignore")
+            ) {
               continue;
             }
-            if (rule.pattern.test(line)) {
+            const match = rule.pattern.exec(line);
+            if (match) {
               ruleCounts[rule.ruleId] = (ruleCounts[rule.ruleId] ?? 0) + 1;
               alerts.push({
                 ruleId: rule.ruleId,
                 file: reportedFile,
                 line: lineNum,
+                column: match.index + 1,
                 severity: rule.severity,
                 category: rule.category,
                 description: rule.description,
-                snippet: line.trim(),
+                snippet: snippetAround(line, match.index),
               });
             }
           }
@@ -190,5 +221,6 @@ export async function analyzeUnpackedAst(
     alerts,
     securityScore,
     ruleCounts,
+    skippedDirectories,
   };
 }

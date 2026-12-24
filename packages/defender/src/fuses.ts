@@ -1,9 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+export type FuseState = "enabled" | "disabled" | "removed" | "inherit" | "absent" | "unknown";
 
 export interface ElectronFuseStatus {
   name: string;
   wireIndex: number;
   description: string;
+  state: FuseState;
   enabled: boolean;
   securityCritical: boolean;
   recommendation: string;
@@ -14,87 +18,123 @@ export interface FuseInspectionReport {
   fusesFound: boolean;
   fuseVersion?: number;
   sentinelOffset?: number;
+  /** Fuse wires in the file: two in a universal macOS binary, one per architecture. */
+  wireCount?: number;
   fuses: Record<string, ElectronFuseStatus>;
   allSecurityCriticalPassing: boolean;
   violations: string[];
 }
 
+/** Electron's fuse wire, version 1, in the order that `@electron/fuses` defines. */
 export const CANONICAL_FUSES: Record<string, { wireIndex: number; description: string; expected: boolean; critical: boolean }> = {
   runAsNode: {
     wireIndex: 0,
-    description: "Disable ELECTRON_RUN_AS_NODE environment variable",
+    description: "ELECTRON_RUN_AS_NODE turns the application into a plain Node.js",
     expected: false,
     critical: true,
   },
   enableCookieEncryption: {
     wireIndex: 1,
-    description: "Enable platform cookie store encryption",
+    description: "Cookies on disk are encrypted with a key from the operating system",
     expected: true,
     critical: false,
   },
-  onlyLoadAppFromAsar: {
+  enableNodeOptionsEnvironmentVariable: {
     wireIndex: 2,
-    description: "Ensure application code only loads from app.asar",
-    expected: true,
+    description: "NODE_OPTIONS and NODE_EXTRA_CA_CERTS are honoured",
+    expected: false,
     critical: true,
   },
-  loadBrowserProcessSpecificCode: {
-    wireIndex: 3,
-    description: "Restrict node_main to browser process",
-    expected: true,
-    critical: false,
-  },
   enableNodeCliInspectArguments: {
-    wireIndex: 4,
-    description: "Disable --inspect and --inspect-brk debugging flags in release",
+    wireIndex: 3,
+    description: "--inspect and similar debugging flags are honoured",
     expected: false,
     critical: true,
   },
   enableEmbeddedAsarIntegrityValidation: {
-    wireIndex: 5,
-    description: "Validate SHA-256 header and block hashes on app.asar",
+    wireIndex: 4,
+    description: "app.asar is checked against the hash built into the application",
     expected: true,
     critical: true,
   },
-  onlyLoadAppFromAsarStrict: {
-    wireIndex: 6,
-    description: "Strict isolation refusing non-asar fallback directories",
+  onlyLoadAppFromAsar: {
+    wireIndex: 5,
+    description: "Application code is loaded from app.asar and nowhere else",
     expected: true,
     critical: true,
+  },
+  loadBrowserProcessSpecificV8Snapshot: {
+    wireIndex: 6,
+    description: "The browser process loads its own V8 snapshot file",
+    expected: false,
+    critical: false,
+  },
+  grantFileProtocolExtraPrivileges: {
+    wireIndex: 7,
+    description: "Pages from file:// get more rights than in a browser",
+    expected: false,
+    critical: false,
+  },
+  wasmTrapHandlers: {
+    wireIndex: 8,
+    description: "WebAssembly bounds checks use trap handlers",
+    expected: true,
+    critical: false,
   },
 };
 
-const FUSE_SENTINELS = [
-  Buffer.from("dL7nAb"), // Ceasefire canonical Electron fuse prefix
-  Buffer.from("dL7pKGv"), // Standard upstream Electron fuse sentinel prefix
-];
+/** Marks the fuse wire in every Electron binary since version 12. */
+const FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
+const SUPPORTED_WIRE_VERSION = 1;
 
 /**
- * Constructs a binary fuse wire buffer matching CANONICAL_FUSES for fixture generation and testing.
- * Defaults to the secure expected value for every canonical fuse unless overridden.
+ * Builds a fuse wire for fixtures: sentinel, version, length, one state byte per fuse.
+ * Every fuse has its recommended value unless overridden.
  */
 export function buildFuseWirePayload(
   overrides: Partial<Record<string, boolean>> = {},
-  version = 1
+  version = SUPPORTED_WIRE_VERSION
 ): Buffer {
-  const sentinel = FUSE_SENTINELS[0];
-  const maxIndex = Math.max(...Object.values(CANONICAL_FUSES).map((f) => f.wireIndex));
-  const payload = Buffer.alloc(sentinel.length + 1 + maxIndex + 1, 0x30);
-  sentinel.copy(payload, 0);
-  payload[sentinel.length] = version & 0xff;
-
+  const states = Buffer.alloc(Object.keys(CANONICAL_FUSES).length);
   for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
-    const enabled = overrides[key] !== undefined ? Boolean(overrides[key]) : meta.expected;
-    payload[sentinel.length + 1 + meta.wireIndex] = enabled ? 0x31 : 0x30;
+    states[meta.wireIndex] = (overrides[key] ?? meta.expected) ? 0x31 : 0x30;
   }
-
-  return payload;
+  return Buffer.concat([FUSE_SENTINEL, Buffer.from([version & 0xff, states.length]), states]);
 }
 
 /**
- * Inspects a native binary or Mach-O executable for Electron fuse wire configurations.
+ * On macOS the wire is in the framework, not in the small launcher of the bundle. An
+ * application may have renamed "Electron Framework", so the others are searched as well.
  */
-export async function inspectElectronFuses(binaryPath: string): Promise<FuseInspectionReport> {
+async function resolveFuseBinary(path: string): Promise<string> {
+  const bundle = /^(.*\.app)(?:\/Contents\/MacOS\/[^/]+)?$/i.exec(resolve(path))?.[1];
+  if (!bundle) return path;
+  const folder = join(bundle, "Contents", "Frameworks");
+  const usual = join(folder, "Electron Framework.framework", "Electron Framework");
+  if (await stat(usual).catch(() => null)) return usual;
+  const names = (await readdir(folder).catch(() => [])).filter((n) => n.endsWith(".framework")).sort();
+  for (const name of names) {
+    const candidate = join(folder, name, name.slice(0, -".framework".length));
+    const content = await readFile(candidate).catch(() => null);
+    if (content?.includes(FUSE_SENTINEL)) return candidate;
+  }
+  return usual;
+}
+
+function decodeState(byte: number): FuseState {
+  if (byte === 0x30) return "disabled";
+  if (byte === 0x31) return "enabled";
+  if (byte === 0x72) return "removed";
+  if (byte === 0x90) return "inherit";
+  return "unknown";
+}
+
+/**
+ * Reads the Electron fuses of a binary or a macOS application bundle. Every wire in
+ * the file has to pass, so one weak architecture fails a universal binary.
+ */
+export async function inspectElectronFuses(path: string): Promise<FuseInspectionReport> {
+  const binaryPath = await resolveFuseBinary(path);
   const violations: string[] = [];
   const fuses: Record<string, ElectronFuseStatus> = {};
 
@@ -111,91 +151,68 @@ export async function inspectElectronFuses(binaryPath: string): Promise<FuseInsp
     };
   }
 
-  let sentinelIndex = -1;
-  let matchedSentinel: Buffer = FUSE_SENTINELS[0];
-  for (const sentinel of FUSE_SENTINELS) {
-    const idx = buffer.indexOf(sentinel);
-    if (idx !== -1) {
-      sentinelIndex = idx;
-      matchedSentinel = sentinel;
-      break;
-    }
+  const offsets: number[] = [];
+  for (let at = buffer.indexOf(FUSE_SENTINEL); at !== -1; at = buffer.indexOf(FUSE_SENTINEL, at + 1)) {
+    offsets.push(at);
   }
-
-  if (sentinelIndex === -1) {
-    // If sentinel isn't found, default all fuses to unconfigured (unsafe)
-    for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
-      fuses[key] = {
-        name: key,
-        wireIndex: meta.wireIndex,
-        description: meta.description,
-        enabled: false,
-        securityCritical: meta.critical,
-        recommendation: `Enable fuse in build tooling (current: unconfigured/absent)`,
-      };
-      if (meta.critical && meta.expected) {
-        violations.push(`Critical fuse '${key}' is not active or fuse sentinel missing`);
-      }
-    }
-
+  if (offsets.length === 0) {
     return {
       binaryPath,
       fusesFound: false,
-      fuses,
+      fuses: {},
       allSecurityCriticalPassing: false,
-      violations,
+      violations: ["No Electron fuse wire in this file: not an Electron binary, or older than Electron 12"],
     };
   }
 
-  const versionOffset = sentinelIndex + matchedSentinel.length;
-  const fuseVersion = versionOffset < buffer.length ? buffer[versionOffset] : undefined;
-  let criticalPass = true;
+  offsets.forEach((offset, wire) => {
+    const label = offsets.length > 1 ? ` (architecture ${wire + 1} of ${offsets.length})` : "";
+    const header = offset + FUSE_SENTINEL.length;
+    const version = buffer[header];
+    const length = buffer[header + 1] ?? 0;
+    if (version !== SUPPORTED_WIRE_VERSION) {
+      violations.push(`Unsupported fuse wire version ${version ?? "missing"}${label}`);
+      return;
+    }
 
-  for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
-    const byteOffset = versionOffset + 1 + meta.wireIndex;
-    const isTruncated = byteOffset >= buffer.length;
-    const wireValue = isTruncated ? 0x00 : buffer[byteOffset];
-    const isEnabled = wireValue === 0x31 || wireValue === 0x01; // '1' or 0x01
+    for (const [key, meta] of Object.entries(CANONICAL_FUSES)) {
+      const byte = meta.wireIndex < length ? buffer[header + 2 + meta.wireIndex] : undefined;
+      const state = byte === undefined ? "absent" : decodeState(byte);
+      const passed = state === "removed" || state === (meta.expected ? "enabled" : "disabled");
+      const wanted = meta.expected ? "enabled" : "disabled";
 
-    if (isTruncated) {
-      if (meta.critical) {
-        criticalPass = false;
-        violations.push(`Fuse wire table truncated before critical fuse '${key}'`);
+      if (!passed && meta.critical) {
+        violations.push(
+          state === "absent"
+            ? meta.wireIndex < length
+              ? `Fuse wire truncated before critical fuse '${key}'${label}`
+              : `Critical fuse '${key}' does not exist in this Electron version${label}`
+            : `Fuse violation: '${key}' should be ${wanted} but is ${state}${label}`
+        );
       }
+      // Keep the first failing architecture, so that the summary never looks better than the file.
+      const known = fuses[key];
+      if (known && (passed || known.recommendation !== "As recommended")) continue;
       fuses[key] = {
         name: key,
         wireIndex: meta.wireIndex,
         description: meta.description,
-        enabled: false,
+        state,
+        enabled: state === "enabled",
         securityCritical: meta.critical,
-        recommendation: "Fuse table truncated in binary; rebuild with full Electron fuse wire",
+        recommendation: passed ? "As recommended" : `Should be ${wanted}`,
       };
-      continue;
     }
-
-    const passed = isEnabled === meta.expected;
-    if (!passed && meta.critical) {
-      criticalPass = false;
-      violations.push(`Fuse violation: '${key}' expected ${meta.expected} but was ${isEnabled}`);
-    }
-
-    fuses[key] = {
-      name: key,
-      wireIndex: meta.wireIndex,
-      description: meta.description,
-      enabled: isEnabled,
-      securityCritical: meta.critical,
-      recommendation: passed ? "Optimal security configuration" : `Toggle fuse to ${meta.expected}`,
-    };
-  }
+  });
 
   return {
     binaryPath,
     fusesFound: true,
-    fuseVersion,
-    sentinelOffset: sentinelIndex,
+    fuseVersion: buffer[offsets[0] + FUSE_SENTINEL.length],
+    sentinelOffset: offsets[0],
+    wireCount: offsets.length,
     fuses,
-    allSecurityCriticalPassing: criticalPass,
+    allSecurityCriticalPassing: violations.length === 0,
     violations,
   };
 }

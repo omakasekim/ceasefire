@@ -1,6 +1,20 @@
-import { spawn } from "node:child_process";
-import { mkdtemp, readdir, readFile, stat, lstat, realpath } from "node:fs/promises";
-import { join, resolve, relative, isAbsolute, posix, sep } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve, relative, isAbsolute, posix, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 
@@ -10,16 +24,24 @@ export interface AsarMemberManifest {
   sha256: string;
 }
 
+export interface SymlinkEntry {
+  path: string;
+  target: string;
+}
+
 export interface AsarExtractionResult {
   archivePath: string;
   destinationDir: string;
   totalFiles: number;
   totalBytes: number;
   manifest: AsarMemberManifest[];
+  symlinks: SymlinkEntry[];
   archiveDigest: string;
   merkleRoot: string;
   unpackedCleanly: boolean;
   errors: string[];
+  /** Files next to the archive that differ from its header, as code signing leaves them. */
+  warnings: string[];
 }
 
 export interface AsarHeaderIntegrityReport {
@@ -28,8 +50,25 @@ export interface AsarHeaderIntegrityReport {
   headerBytes: number;
   dataOffset: number;
   fileCount: number;
+  /** Packed files whose content was compared with the SHA-256 blocks in the header. */
+  verifiedFileCount: number;
+  /** Packed files for which the header carries no hashes. */
+  unhashedFileCount: number;
   archiveDigest: string;
+  /** SHA-256 of the header text: the value that Electron compares with ElectronAsarIntegrity. */
+  headerDigest: string;
   violations: string[];
+}
+
+interface ArchiveEntry {
+  kind: "directory" | "file" | "link";
+  path: string;
+  start: number;
+  size: number;
+  executable: boolean;
+  unpacked: boolean;
+  integrity?: unknown;
+  target: string;
 }
 
 export interface ManifestVerificationResult {
@@ -40,13 +79,16 @@ export interface ManifestVerificationResult {
   missingFiles: string[];
   extraFiles: string[];
   modifiedFiles: string[];
+  changedSymlinks: string[];
   errors: string[];
 }
 
 const EMPTY_MERKLE_ROOT = createHash("sha256").update("ceasefire:merkle:empty:v1").digest("hex");
 
 function normalizeRelPosix(relPath: string): string {
-  return relPath.split(sep).join(posix.sep).replace(/\\/g, "/");
+  // A backslash is an ordinary character in a POSIX file name. Folding it into "/" would
+  // let a file called "lib\\a.js" stand in for "lib/a.js".
+  return relPath.split(sep).join(posix.sep);
 }
 
 /**
@@ -140,14 +182,206 @@ export function computeMerkleRoot(manifest: AsarMemberManifest[]): string {
   return layer[0].toString("hex");
 }
 
+function sha256(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** Compares content with the `integrity` record that Electron's packer writes for each file. */
+function findIntegrityError(content: Buffer, integrity: unknown): string | null {
+  const record = integrity as { algorithm?: unknown; hash?: unknown; blockSize?: unknown; blocks?: unknown };
+  if (!record || typeof record !== "object" || record.algorithm !== "SHA256") {
+    return "integrity record does not use SHA256";
+  }
+  if (sha256(content) !== record.hash) return "content does not match its SHA-256 hash";
+  const { blockSize, blocks } = record;
+  if (!Number.isSafeInteger(blockSize) || (blockSize as number) < 1 || !Array.isArray(blocks)) {
+    return "integrity record has no valid block list";
+  }
+  const size = blockSize as number;
+  const expected: string[] = [];
+  for (let at = 0; at < content.length; at += size) expected.push(sha256(content.subarray(at, at + size)));
+  // Packers write either no block or one empty block for an empty file.
+  if (content.length === 0 && blocks.length === 1) expected.push(sha256(""));
+  if (blocks.length !== expected.length) return `has ${blocks.length} block hashes instead of ${expected.length}`;
+  const wrong = expected.findIndex((hash, n) => hash !== blocks[n]);
+  return wrong === -1 ? null : `block ${wrong} does not match its SHA-256 hash`;
+}
+
+function parseArchive(
+  buf: Buffer,
+  archivePath: string
+): { report: AsarHeaderIntegrityReport; entries: ArchiveEntry[] } {
+  const violations: string[] = [];
+  const entries: ArchiveEntry[] = [];
+  const report: AsarHeaderIntegrityReport = {
+    archivePath,
+    valid: false,
+    headerBytes: 0,
+    dataOffset: 0,
+    fileCount: 0,
+    verifiedFileCount: 0,
+    unhashedFileCount: 0,
+    archiveDigest: sha256(buf),
+    headerDigest: "",
+    violations,
+  };
+  const fail = (message: string) => {
+    violations.push(message);
+    return { report, entries: [] };
+  };
+
+  if (buf.length < 16) {
+    return fail("Truncated ASAR archive: smaller than 16-byte Chromium Pickle header");
+  }
+
+  const sizePickleLen = buf.readUInt32LE(0);
+  const headerSize = buf.readUInt32LE(4);
+  const headerPayloadSize = buf.readUInt32LE(8);
+  const headerJsonByteLen = buf.readUInt32LE(12);
+  const dataOffset = 8 + headerSize;
+  report.headerBytes = headerSize;
+  report.dataOffset = dataOffset;
+
+  if (sizePickleLen !== 4) {
+    violations.push(`Unexpected ASAR size pickle framing (${sizePickleLen}, expected 4)`);
+  }
+  if (headerSize < 8 || dataOffset > buf.length) {
+    return fail(`ASAR header size (${headerSize}) exceeds archive bounds (${buf.length})`);
+  }
+  if (headerJsonByteLen > headerPayloadSize || 16 + headerJsonByteLen > dataOffset) {
+    return fail(`ASAR header JSON length (${headerJsonByteLen}) exceeds pickle bounds (${headerPayloadSize})`);
+  }
+
+  const headerText = buf.subarray(16, 16 + headerJsonByteLen);
+  report.headerDigest = sha256(headerText);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(headerText.toString("utf-8")) as Record<string, unknown>;
+  } catch (err) {
+    return fail(`Malformed ASAR header JSON: ${(err as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || !parsed.files || typeof parsed.files !== "object") {
+    return fail("ASAR header missing root 'files' object");
+  }
+
+  const payloadLength = buf.length - dataOffset;
+
+  function inspectFile(child: Record<string, unknown>, path: string) {
+    report.fileCount++;
+    const size = child.size;
+    const unpacked = child.unpacked === true;
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
+      violations.push(`Invalid file size for '${path}': ${String(size)}`);
+      return;
+    }
+    const entry: ArchiveEntry = {
+      kind: "file",
+      path,
+      start: 0,
+      size,
+      executable: child.executable === true,
+      unpacked,
+      integrity: child.integrity,
+      target: "",
+    };
+    entries.push(entry);
+    if (unpacked) return;
+
+    const raw = child.offset;
+    const offset =
+      typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : typeof raw === "number" ? raw : Number.NaN;
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      violations.push(`Invalid file offset for '${path}': ${String(raw)}`);
+      return;
+    }
+    if (offset + size > payloadLength) {
+      violations.push(
+        `ASAR entry '${path}' range [${offset}, ${offset + size}) exceeds payload bounds (${payloadLength})`
+      );
+      return;
+    }
+    entry.start = dataOffset + offset;
+    if (child.integrity === undefined) {
+      report.unhashedFileCount++;
+      return;
+    }
+    const error = findIntegrityError(buf.subarray(entry.start, entry.start + size), child.integrity);
+    if (error) violations.push(`ASAR entry '${path}' ${error}`);
+    else report.verifiedFileCount++;
+  }
+
+  function inspectLink(link: string, path: string) {
+    const target = link.replace(/\\/g, "/");
+    if (target.startsWith("/") || /^[a-zA-Z]:/.test(target)) {
+      violations.push(`ASAR symlink '${path}' points to absolute path '${link}'`);
+      return;
+    }
+    const virtualRoot = "/ceasefire-virtual-asar-root";
+    // The header stores targets relative to the archive root.
+    const resolved = posix.resolve(virtualRoot, target);
+    if (containsControlChars(target) || (resolved !== virtualRoot && !resolved.startsWith(`${virtualRoot}/`))) {
+      violations.push(`ASAR symlink '${path}' escapes archive root via '${link}'`);
+      return;
+    }
+    entries.push({
+      kind: "link",
+      path,
+      start: 0,
+      size: 0,
+      executable: false,
+      unpacked: false,
+      target: posix.relative(posix.dirname(`${virtualRoot}/${path}`), resolved) || ".",
+    });
+  }
+
+  function inspectNode(node: Record<string, unknown>, currentRel: string, depth: number) {
+    if (depth > 64) {
+      violations.push(`ASAR directory depth limit exceeded at '${currentRel}'`);
+      return;
+    }
+    const files = node.files as Record<string, Record<string, unknown>>;
+    for (const name of Object.keys(files).sort()) {
+      if (
+        !name ||
+        name === "." ||
+        name === ".." ||
+        name.includes("/") ||
+        name.includes("\\") ||
+        containsControlChars(name)
+      ) {
+        violations.push(`Hostile ASAR entry name detected: ${JSON.stringify(name)} under '${currentRel || "/"}'`);
+        continue;
+      }
+
+      const child = files[name];
+      const path = currentRel ? `${currentRel}/${name}` : name;
+      if (!child || typeof child !== "object") {
+        violations.push(`Malformed ASAR metadata node at '${path}'`);
+      } else if (typeof child.link === "string") {
+        inspectLink(child.link, path);
+      } else if (child.files && typeof child.files === "object") {
+        entries.push({
+          kind: "directory", path, start: 0, size: 0, executable: false, unpacked: false, target: "",
+        });
+        inspectNode(child, path, depth + 1);
+      } else {
+        inspectFile(child, path);
+      }
+    }
+  }
+
+  inspectNode(parsed, "", 0);
+  report.valid = violations.length === 0;
+  return { report, entries };
+}
+
 /**
- * Statically parses and verifies the binary Chromium Pickle header of an ASAR archive
- * BEFORE extraction, detecting traversal entries, out-of-bounds offsets, and escaping symlinks.
+ * Checks an ASAR archive without extracting it: header framing, entry names, symlink
+ * targets, file ranges, and the SHA-256 block hashes of every packed file that has them.
  */
 export async function verifyAsarHeaderIntegrity(
   archivePath: string
 ): Promise<AsarHeaderIntegrityReport> {
-  const violations: string[] = [];
   let buf: Buffer;
   try {
     buf = await readFile(archivePath);
@@ -158,224 +392,79 @@ export async function verifyAsarHeaderIntegrity(
       headerBytes: 0,
       dataOffset: 0,
       fileCount: 0,
+      verifiedFileCount: 0,
+      unhashedFileCount: 0,
       archiveDigest: "",
+      headerDigest: "",
       violations: [`Unable to read ASAR archive: ${(err as Error).message}`],
     };
   }
-
-  const archiveDigest = createHash("sha256").update(buf).digest("hex");
-
-  if (buf.length < 16) {
-    return {
-      archivePath,
-      valid: false,
-      headerBytes: 0,
-      dataOffset: 0,
-      fileCount: 0,
-      archiveDigest,
-      violations: ["Truncated ASAR archive: smaller than 16-byte Chromium Pickle header"],
-    };
-  }
-
-  const sizePickleLen = buf.readUInt32LE(0);
-  const headerSize = buf.readUInt32LE(4);
-  const headerPayloadSize = buf.readUInt32LE(8);
-  const headerJsonByteLen = buf.readUInt32LE(12);
-
-  if (sizePickleLen !== 4) {
-    violations.push(`Unexpected ASAR size pickle framing (${sizePickleLen}, expected 4)`);
-  }
-
-  const dataOffset = 8 + headerSize;
-  if (headerSize < 8 || dataOffset > buf.length) {
-    violations.push(`ASAR header size (${headerSize}) exceeds archive bounds (${buf.length})`);
-    return {
-      archivePath,
-      valid: false,
-      headerBytes: headerSize,
-      dataOffset,
-      fileCount: 0,
-      archiveDigest,
-      violations,
-    };
-  }
-
-  if (headerJsonByteLen > headerPayloadSize || 16 + headerJsonByteLen > dataOffset) {
-    violations.push(
-      `ASAR header JSON length (${headerJsonByteLen}) exceeds pickle bounds (${headerPayloadSize})`
-    );
-    return {
-      archivePath,
-      valid: false,
-      headerBytes: headerSize,
-      dataOffset,
-      fileCount: 0,
-      archiveDigest,
-      violations,
-    };
-  }
-
-  const jsonStr = buf.subarray(16, 16 + headerJsonByteLen).toString("utf-8");
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(jsonStr) as Record<string, unknown>;
-  } catch (err) {
-    violations.push(`Malformed ASAR header JSON: ${(err as Error).message}`);
-    return {
-      archivePath,
-      valid: false,
-      headerBytes: headerSize,
-      dataOffset,
-      fileCount: 0,
-      archiveDigest,
-      violations,
-    };
-  }
-
-  if (!parsed || typeof parsed !== "object" || !parsed.files || typeof parsed.files !== "object") {
-    violations.push("ASAR header missing root 'files' object");
-    return {
-      archivePath,
-      valid: false,
-      headerBytes: headerSize,
-      dataOffset,
-      fileCount: 0,
-      archiveDigest,
-      violations,
-    };
-  }
-
-  const payloadLength = buf.length - dataOffset;
-  let fileCount = 0;
-
-  function inspectNode(node: Record<string, unknown>, currentRel: string, depth: number) {
-    if (depth > 64) {
-      violations.push(`ASAR directory depth limit exceeded at '${currentRel}'`);
-      return;
-    }
-
-    const files = node.files as Record<string, Record<string, unknown>> | undefined;
-    if (files && typeof files === "object") {
-      for (const name of Object.keys(files).sort()) {
-        if (
-          !name ||
-          name === "." ||
-          name === ".." ||
-          name.includes("/") ||
-          name.includes("\\") ||
-          containsControlChars(name)
-        ) {
-          violations.push(`Hostile ASAR entry name detected: '${name}' under '${currentRel || "/"}'`);
-          continue;
-        }
-
-        const child = files[name];
-        const nextRel = currentRel ? `${currentRel}/${name}` : name;
-        if (!child || typeof child !== "object") {
-          violations.push(`Malformed ASAR metadata node at '${nextRel}'`);
-          continue;
-        }
-
-        if (typeof child.link === "string") {
-          const linkTarget = child.link.replace(/\\/g, "/");
-          if (linkTarget.startsWith("/") || /^[a-zA-Z]:/.test(linkTarget)) {
-            violations.push(`ASAR symlink '${nextRel}' points to absolute path '${child.link}'`);
-          } else {
-            const virtualRoot = "/ceasefire-virtual-asar-root";
-            const resolved = posix.resolve(virtualRoot, posix.dirname(nextRel), linkTarget);
-            if (resolved !== virtualRoot && !resolved.startsWith(`${virtualRoot}/`)) {
-              violations.push(`ASAR symlink '${nextRel}' escapes archive root via '${child.link}'`);
-            }
-          }
-          continue;
-        }
-
-        if (child.files && typeof child.files === "object") {
-          inspectNode(child, nextRel, depth + 1);
-          continue;
-        }
-
-        fileCount++;
-        const isUnpacked = child.unpacked === true;
-        const sizeVal = child.size;
-        if (typeof sizeVal !== "number" || !Number.isInteger(sizeVal) || sizeVal < 0) {
-          violations.push(`Invalid file size for '${nextRel}': ${String(sizeVal)}`);
-        }
-
-        if (!isUnpacked) {
-          const offsetRaw = child.offset;
-          const offsetNum =
-            typeof offsetRaw === "string" && /^\d+$/.test(offsetRaw)
-              ? Number(offsetRaw)
-              : typeof offsetRaw === "number"
-              ? offsetRaw
-              : Number.NaN;
-
-          if (!Number.isSafeInteger(offsetNum) || offsetNum < 0) {
-            violations.push(`Invalid file offset for '${nextRel}': ${String(offsetRaw)}`);
-          } else if (typeof sizeVal === "number" && offsetNum + sizeVal > payloadLength) {
-            violations.push(
-              `ASAR entry '${nextRel}' range [${offsetNum}, ${offsetNum + sizeVal}) exceeds payload bounds (${payloadLength})`
-            );
-          }
-        }
-      }
-    }
-  }
-
-  inspectNode(parsed, "", 0);
-
-  return {
-    archivePath,
-    valid: violations.length === 0,
-    headerBytes: headerSize,
-    dataOffset,
-    fileCount,
-    archiveDigest,
-    violations,
-  };
+  return parseArchive(buf, archivePath).report;
 }
 
-async function runAsarExtract(archivePath: string, destDir: string): Promise<void> {
-  try {
-    const asarMod = await import("@electron/asar");
-    const extractAll = asarMod.extractAll ?? asarMod.default?.extractAll;
-    if (typeof extractAll === "function") {
-      extractAll(resolve(archivePath), resolve(destDir));
-      return;
-    }
-  } catch {
-    // Fallback to CLI invocation below if package cannot be imported directly
-  }
+/** Reads a file that the archive keeps next to itself in `<archive>.unpacked`. */
+async function readUnpackedFile(
+  archivePath: string,
+  entry: ArchiveEntry
+): Promise<{ content: Buffer; difference: string | null }> {
+  const root = await realpath(`${resolve(archivePath)}.unpacked`);
+  const source = await realpath(join(root, entry.path));
+  if (escapesBase(relative(root, source))) throw new Error("leaves the .unpacked folder through a symlink");
+  const content = await readFile(source);
+  const difference =
+    content.length !== entry.size
+      ? `has ${content.length} bytes instead of ${entry.size}`
+      : entry.integrity === undefined
+        ? null
+        : findIntegrityError(content, entry.integrity);
+  return { content, difference };
+}
 
-  await new Promise<void>((res, rej) => {
-    const child = spawn("npx", ["@electron/asar", "extract", resolve(archivePath), resolve(destDir)], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    let stderr = "";
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("close", (code) => {
-      if (code === 0) {
-        res();
-      } else {
-        rej(new Error(`npx @electron/asar extract failed with code ${code}: ${stderr}`));
+/**
+ * Writes the entries into an empty folder. Symlinks come last and nothing is ever
+ * overwritten, so no entry can be written through a link or replace another one, also
+ * where the file system ignores case.
+ */
+async function writeEntries(
+  buf: Buffer,
+  archivePath: string,
+  entries: ArchiveEntry[],
+  destDir: string
+): Promise<{ errors: string[]; warnings: string[] }> {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  for (const entry of entries) {
+    assertPathConfinement(entry.path, destDir);
+    const path = join(destDir, entry.path);
+    if (entry.kind === "directory") {
+      await mkdir(path);
+    } else if (entry.kind === "file") {
+      let content = buf.subarray(entry.start, entry.start + entry.size);
+      if (entry.unpacked) {
+        try {
+          const unpacked = await readUnpackedFile(archivePath, entry);
+          content = unpacked.content;
+          if (unpacked.difference) warnings.push(`Unpacked file '${entry.path}' ${unpacked.difference}`);
+        } catch (err) {
+          errors.push(`Unpacked file '${entry.path}': ${(err as Error).message}`);
+          continue;
+        }
       }
-    });
-
-    child.on("error", (err) => {
-      rej(err);
-    });
-  });
+      await writeFile(path, content, { flag: "wx" });
+      if (entry.executable) await chmod(path, 0o755);
+    }
+  }
+  for (const entry of entries) {
+    if (entry.kind === "link") await symlink(entry.target, join(destDir, entry.path));
+  }
+  return { errors, warnings };
 }
 
 async function collectSortedManifest(
   rootDir: string
-): Promise<{ manifest: AsarMemberManifest[]; totalBytes: number; errors: string[] }> {
+): Promise<{ manifest: AsarMemberManifest[]; symlinks: SymlinkEntry[]; totalBytes: number; errors: string[] }> {
   const manifest: AsarMemberManifest[] = [];
+  const symlinks: SymlinkEntry[] = [];
   const errors: string[] = [];
   let totalBytes = 0;
   const realRoot = await realpath(rootDir);
@@ -388,10 +477,9 @@ async function collectSortedManifest(
       const fullPath = join(dir, entry.name);
       const relPath = relPrefix ? join(relPrefix, entry.name) : entry.name;
 
-      assertPathConfinement(relPath, rootDir);
-
       const linkStat = await lstat(fullPath);
       if (linkStat.isSymbolicLink()) {
+        symlinks.push({ path: normalizeRelPosix(relPath), target: await readlink(fullPath) });
         try {
           const resolvedLink = await realpath(fullPath);
           const relFromRoot = relative(realRoot, resolvedLink);
@@ -428,52 +516,81 @@ async function collectSortedManifest(
   }
 
   manifest.sort((a, b) => compareUtf8(a.path, b.path));
-  return { manifest, totalBytes, errors };
+  symlinks.sort((a, b) => compareUtf8(a.path, b.path));
+  return { manifest, symlinks, totalBytes, errors };
 }
 
 /**
- * Extracts an ASAR archive atomically to a dedicated scratch or destination directory
- * after pre-validating its binary header integrity.
+ * Extracts an ASAR archive after checking it. The files are written to a private folder
+ * first and moved into place as a whole, so a failed extraction leaves nothing behind.
+ * A destination that already holds files is refused.
  */
 export async function extractAsarArchive(
   archivePath: string,
   explicitDestDir?: string
 ): Promise<AsarExtractionResult> {
-  const headerCheck = await verifyAsarHeaderIntegrity(archivePath);
-  if (!headerCheck.valid) {
-    throw new Error(
-      `ASAR header integrity pre-check failed: ${headerCheck.violations.join("; ")}`
-    );
+  const buf = await readFile(archivePath);
+  const { report, entries } = parseArchive(buf, archivePath);
+  if (!report.valid) {
+    throw new Error(`ASAR header integrity pre-check failed: ${report.violations.join("; ")}`);
   }
 
-  const destDir = explicitDestDir ?? (await mkdtemp(join(tmpdir(), "ceasefire-asar-extract-")));
-  await runAsarExtract(archivePath, destDir);
+  const target = explicitDestDir === undefined ? undefined : resolve(explicitDestDir);
+  if (target !== undefined) {
+    const existing = await readdir(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (existing && existing.length > 0) throw new Error(`Destination '${explicitDestDir}' is not empty`);
+    await mkdir(dirname(target), { recursive: true });
+  }
 
-  const { manifest, totalBytes, errors } = await collectSortedManifest(destDir);
-  const merkleRoot = computeMerkleRoot(manifest);
-
-  return {
-    archivePath,
-    destinationDir: destDir,
-    totalFiles: manifest.length,
-    totalBytes,
-    manifest,
-    archiveDigest: headerCheck.archiveDigest,
-    merkleRoot,
-    unpackedCleanly: errors.length === 0,
-    errors,
-  };
+  const workDir = await mkdtemp(
+    target === undefined
+      ? join(tmpdir(), "ceasefire-asar-extract-")
+      : join(dirname(target), `.${basename(target)}.partial-`)
+  );
+  try {
+    const written = await writeEntries(buf, archivePath, entries, workDir);
+    const { manifest, symlinks, totalBytes, errors } = await collectSortedManifest(workDir);
+    const escape = errors.find((e) => e.startsWith("Symlink escape"));
+    if (escape) throw new Error(escape);
+    if (target !== undefined) {
+      await chmod(workDir, 0o755);
+      await rmdir(target).catch(() => {});
+      await rename(workDir, target);
+    }
+    const allErrors = [...written.errors, ...errors];
+    return {
+      archivePath,
+      destinationDir: explicitDestDir ?? workDir,
+      totalFiles: manifest.length,
+      totalBytes,
+      manifest,
+      symlinks,
+      archiveDigest: report.archiveDigest,
+      merkleRoot: computeMerkleRoot(manifest),
+      unpackedCleanly: allErrors.length === 0,
+      errors: allErrors,
+      warnings: written.warnings,
+    };
+  } catch (err) {
+    await rm(workDir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 /**
- * Verifies an extracted directory on disk against an expected SHA-256 manifest and optional Merkle root.
+ * Verifies an extracted directory on disk against an expected SHA-256 manifest and optional
+ * Merkle root. Symlinks are not part of the Merkle root; they are compared when a list is given.
  */
 export async function verifyManifest(
   extractedDir: string,
   expectedManifest: AsarMemberManifest[],
-  expectedMerkleRoot?: string
+  expectedMerkleRoot?: string,
+  expectedSymlinks?: SymlinkEntry[]
 ): Promise<ManifestVerificationResult> {
-  const { manifest: actualManifest, errors } = await collectSortedManifest(extractedDir);
+  const { manifest: actualManifest, symlinks, errors } = await collectSortedManifest(extractedDir);
   const computedMerkleRoot = computeMerkleRoot(actualManifest);
 
   const expectedByPath = new Map<string, AsarMemberManifest>();
@@ -505,6 +622,16 @@ export async function verifyManifest(
     }
   }
 
+  const changedSymlinks: string[] = [];
+  if (expectedSymlinks) {
+    const expected = new Map(expectedSymlinks.map((l) => [l.path, l.target]));
+    const actual = new Map(symlinks.map((l) => [l.path, l.target]));
+    for (const path of new Set([...expected.keys(), ...actual.keys()])) {
+      if (expected.get(path) !== actual.get(path)) changedSymlinks.push(path);
+    }
+    changedSymlinks.sort();
+  }
+
   missingFiles.sort();
   extraFiles.sort();
   modifiedFiles.sort();
@@ -519,7 +646,8 @@ export async function verifyManifest(
     errors.length === 0 &&
     missingFiles.length === 0 &&
     extraFiles.length === 0 &&
-    modifiedFiles.length === 0;
+    modifiedFiles.length === 0 &&
+    changedSymlinks.length === 0;
 
   return {
     valid,
@@ -529,6 +657,7 @@ export async function verifyManifest(
     missingFiles,
     extraFiles,
     modifiedFiles,
+    changedSymlinks,
     errors,
   };
 }

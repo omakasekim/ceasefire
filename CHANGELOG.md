@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased]
+
+Security
+
+- Fuses: the inspector looked for a marker that no Electron binary contains and used wrong positions, so it could not read any real application. It now reads the real wire, finds the framework in a `.app`, and checks every architecture of a universal binary. The invented fuses `onlyLoadAppFromAsarStrict` and `loadBrowserProcessSpecificCode` are gone.
+- ASAR: file contents are compared with the SHA-256 block hashes in the header, and the header with `ElectronAsarIntegrity` in `Info.plist`. Before, a changed file passed.
+- ASAR: extraction no longer falls back to `npx`, which downloaded code. It is written here, complete or absent, and refuses a folder that already holds files. The audit deletes its extracted copy.
+- ASAR: a file named `lib\a.js` could stand in for `lib/a.js` in a manifest check.
+- Gatekeeper: callers received the live journal entry and could approve their own action or swap its parameters after approval. They now get copies.
+- Gatekeeper: grants without a valid end never expired; unknown privileges were accepted; `*/secrets/*` as a deny rule missed deeper paths; patterns with many wildcards could hang. Identifiers are full UUIDs.
+- Audit: an audited application could silence findings with `// ceasefire:ignore`. The comment now needs `--honor-ignore`.
+- Sandbox: full-width and percent-encoded addresses, translated IPv4 and documentation ranges are blocked; many more loader and interpreter variables are removed.
+- Signatures: a current time that is not a number skipped the replay check. More credential headers are left out of fingerprints.
+
+Fixed
+
+- Source search: finds `nodeIntegration:!0` and quoted keys as minifiers write them, reads hidden folders and more file types, reports columns and short snippets, and no longer takes quadratic time on hostile input.
+- An audit that scanned nothing gave `PASS` with 100 points; it is `WARN`, or `BLOCK` with `--strict`.
+- SARIF addresses are encoded, and every blocked audit has a result.
+- Ordinary pages with a Turnstile widget or a vendor's name were reported as challenges; `Retry-After: 1.5` was read as a date.
+- Z-scores used rounded statistics, so small values were always anomalies. `HysteresisTracker` flipped at once on `null`.
+- A ledger entry without payload failed its own verification.
+- `visualize` printed fixed results; it now runs the attacks.
+- Unknown options, options without value and files of the wrong shape are errors. `--status 403abc` was accepted.
+
+Added
+
+- `verify --report` and `verifyAttestation` for signed reports; `verify --ledger --head`, which reveals entries cut off at the end.
+- `audit` accepts a `.app`; `--include-dependencies`; `warnings` in reports; symbolic links in manifests.
+
+Changed
+
+- `replayActions` reports `matchesSimulated` for actions that are not committed yet; `committedResult` exists only after the commit.
+- README rewritten: commands, scripts and features that did not exist are removed.
+
 ## [0.3.1] - 2026-12-22
 
 Fixed

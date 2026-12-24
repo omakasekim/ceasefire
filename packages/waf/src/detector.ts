@@ -49,12 +49,17 @@ export function detectChallenge(
   const server = normHeaders["server"] ?? "";
   const isCloudflareServer = server.includes("cloudflare");
 
+  // Scripts and widgets of these vendors are also part of pages that load normally, so on
+  // their own they mean a challenge only together with a status that refuses the request.
+  const refused = [401, 403, 405, 429, 503].includes(statusCode);
+
+  const cfChallenge = cfMitigated === "challenge" || body.includes("__cf_chl_opt");
   if (
-    cfMitigated === "challenge" ||
-    body.includes("__cf_chl_opt") ||
-    body.includes("cloudflare ray id:") ||
-    body.includes("/cdn-cgi/challenge-platform/") ||
-    body.includes("cf-turnstile")
+    cfChallenge ||
+    (refused &&
+      (body.includes("cloudflare ray id:") ||
+        body.includes("/cdn-cgi/challenge-platform/") ||
+        body.includes("cf-turnstile")))
   ) {
     evidence.push("Cloudflare Turnstile / Challenge Interstitial detected");
     if (cfMitigated === "challenge") evidence.push("header:cf-mitigated=challenge");
@@ -63,7 +68,7 @@ export function detectChallenge(
     if (body.includes("cf-turnstile")) evidence.push("token:cf-turnstile");
     return finalize({
       vendor: "cloudflare",
-      isBlocked: statusCode === 403 || statusCode === 429 || statusCode === 503,
+      isBlocked: refused,
       isChallengeInterstitial: true,
       retryAfterSec,
       rayId: cfRay,
@@ -74,17 +79,18 @@ export function detectChallenge(
 
   // 2. DataDome Detection
   if (
-    normHeaders["x-datadome"] ||
-    normHeaders["x-dd-b"] ||
-    body.includes("captcha-delivery.com") ||
-    body.includes("datadome")
+    refused &&
+    (normHeaders["x-datadome"] ||
+      normHeaders["x-dd-b"] ||
+      body.includes("captcha-delivery.com") ||
+      body.includes("datadome"))
   ) {
     evidence.push("DataDome protection payload identified");
     if (normHeaders["x-datadome"]) evidence.push("header:x-datadome");
     if (body.includes("captcha-delivery.com")) evidence.push("token:captcha-delivery.com");
     return finalize({
       vendor: "datadome",
-      isBlocked: statusCode === 403 || statusCode === 429,
+      isBlocked: refused,
       isChallengeInterstitial: true,
       retryAfterSec,
       fingerprintEvidence: evidence,
@@ -94,17 +100,15 @@ export function detectChallenge(
 
   // 3. PerimeterX Detection
   if (
-    body.includes("_pxcaptcha") ||
-    body.includes("perimeterx") ||
     normHeaders["x-px-block"] ||
-    body.includes("px-captcha")
+    (refused && (body.includes("_pxcaptcha") || body.includes("perimeterx") || body.includes("px-captcha")))
   ) {
     evidence.push("PerimeterX captcha challenge page identified");
     if (normHeaders["x-px-block"]) evidence.push("header:x-px-block");
     if (body.includes("_pxcaptcha")) evidence.push("token:_pxcaptcha");
     return finalize({
       vendor: "perimeterx",
-      isBlocked: statusCode === 403 || statusCode === 429,
+      isBlocked: refused,
       isChallengeInterstitial: true,
       retryAfterSec,
       fingerprintEvidence: evidence,
@@ -135,14 +139,13 @@ export function detectChallenge(
   if (
     awsWafAction === "captcha" ||
     awsWafAction === "challenge" ||
-    body.includes("awswafintegration") ||
-    body.includes("aws-waf-token")
+    ((refused || statusCode === 202) && (body.includes("awswafintegration") || body.includes("aws-waf-token")))
   ) {
     evidence.push("AWS WAF managed challenge or captcha detected");
     if (awsWafAction) evidence.push(`header:x-amzn-waf-action=${awsWafAction}`);
     return finalize({
       vendor: "aws-waf",
-      isBlocked: statusCode === 403 || statusCode === 405 || statusCode === 429 || statusCode === 202,
+      isBlocked: refused || statusCode === 202,
       isChallengeInterstitial: true,
       retryAfterSec,
       fingerprintEvidence: evidence,
@@ -188,7 +191,8 @@ function parseRetryAfter(headerValue: string | undefined, nowMs: number): number
     const parsed = parseInt(trimmed, 10);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
   }
-  const dateMs = Date.parse(trimmed);
+  // Date.parse also reads "1.5" or "-5" as a year; an HTTP date begins with a weekday.
+  const dateMs = /^[a-z]{3,9},? /.test(trimmed) ? Date.parse(trimmed) : Number.NaN;
   if (Number.isFinite(dateMs)) {
     const deltaSec = Math.ceil((dateMs - nowMs) / 1000);
     return Math.max(0, deltaSec);

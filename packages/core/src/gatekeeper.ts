@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AuditLedger, type AuditLedgerEntry, type LedgerVerificationResult } from "./audit-ledger.js";
+import { AuditLedger, canonicalJson, type AuditLedgerEntry, type LedgerVerificationResult } from "./audit-ledger.js";
 
 export type CapabilityPrivilege = "READ" | "WRITE" | "EXECUTE" | "ADMIN";
 
@@ -64,8 +64,59 @@ export interface ReplayStepResult {
   status: GatekeeperAction["status"];
   replayed: boolean;
   result?: unknown;
+  /** For committed actions: the replay gave the recorded result. */
   matchesCommitted?: boolean;
+  /** For actions that are approved but not yet committed: it gave the simulated result. */
+  matchesSimulated?: boolean;
   error?: string;
+}
+
+const PRIVILEGE_LEVELS: Record<CapabilityPrivilege, number> = { READ: 1, WRITE: 2, EXECUTE: 3, ADMIN: 4 };
+
+function assertPrivilege(privilege: string): void {
+  if (!Object.hasOwn(PRIVILEGE_LEVELS, privilege)) throw new Error(`Unknown privilege '${privilege}'`);
+}
+
+/** A copy where that is possible; results may hold functions or promises, which cannot be copied. */
+function copyResult<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Callers get copies of journal entries. With the entry itself, the code that proposed an
+ * action could set its status to APPROVED, or swap the parameters after the approval.
+ */
+function copyAction<P, R>(action: GatekeeperAction<P, R>): GatekeeperAction<P, R> {
+  const copy = { ...action, parameters: structuredClone(action.parameters) };
+  if ("simulatedResult" in action) copy.simulatedResult = copyResult(action.simulatedResult);
+  if ("committedResult" in action) copy.committedResult = copyResult(action.committedResult);
+  return copy;
+}
+
+/** Glob match in linear space: `*` stays within a segment, `**` crosses them. */
+function globMatches(text: string, pattern: string): boolean {
+  let reachable = new Array<boolean>(text.length + 1).fill(false);
+  reachable[0] = true;
+  for (let p = 0; p < pattern.length; p++) {
+    const next = new Array<boolean>(text.length + 1).fill(false);
+    if (pattern[p] === "*") {
+      const deep = pattern[p + 1] === "*";
+      if (deep) p++;
+      let open = false;
+      for (let t = 0; t <= text.length; t++) {
+        open = reachable[t] || (open && (deep || text[t - 1] !== "/"));
+        next[t] = open;
+      }
+    } else {
+      for (let t = 0; t < text.length; t++) next[t + 1] = reachable[t] && text[t] === pattern[p];
+    }
+    reachable = next;
+  }
+  return reachable[text.length];
 }
 
 /**
@@ -75,7 +126,6 @@ export interface ReplayStepResult {
 export class GatekeeperMesh {
   private grants: Map<string, CapabilityGrant> = new Map();
   private denyRules: Map<string, DenyRule> = new Map();
-  private readonly patternCache: Map<string, RegExp> = new Map();
   private actionJournal: Map<string, GatekeeperAction> = new Map();
   private readonly ledger: AuditLedger;
   private readonly nowFn: () => number;
@@ -93,7 +143,7 @@ export class GatekeeperMesh {
       this.idCounter++;
       return `${prefix}_${String(this.idCounter).padStart(8, "0")}`;
     }
-    return `${prefix}_${randomUUID().slice(0, 8)}`;
+    return `${prefix}_${randomUUID()}`;
   }
 
   public registerGrant(grant: Omit<CapabilityGrant, "grantId">): CapabilityGrant {
@@ -102,6 +152,10 @@ export class GatekeeperMesh {
     }
     if (grant.maxUses !== undefined && (!Number.isInteger(grant.maxUses) || grant.maxUses < 1)) {
       throw new Error("maxUses must be a positive integer");
+    }
+    assertPrivilege(grant.privilege);
+    if (typeof grant.expiresAtMs !== "number" || Number.isNaN(grant.expiresAtMs)) {
+      throw new Error("expiresAtMs must be a number; a grant without a valid end would never expire");
     }
 
     const fullGrant: CapabilityGrant = {
@@ -188,6 +242,7 @@ export class GatekeeperMesh {
     if (!rule.resourcePattern || !this.isSafeResourceIdentifier(rule.resourcePattern, true)) {
       throw new Error(`Invalid deny rule resource pattern: '${rule.resourcePattern}'`);
     }
+    assertPrivilege(rule.privilege);
     const fullRule: DenyRule = {
       ...rule,
       ruleId: this.nextId("deny"),
@@ -230,7 +285,7 @@ export class GatekeeperMesh {
     privilege: CapabilityPrivilege,
     context: AccessContext = {}
   ): AccessDecision {
-    const now = context.nowMs ?? this.nowFn();
+    const now = Number.isFinite(context.nowMs) ? (context.nowMs as number) : this.nowFn();
     const subject = context.subject ?? "default";
 
     if (!resource || !this.isSafeResourceIdentifier(resource, false)) {
@@ -256,7 +311,7 @@ export class GatekeeperMesh {
       const subjectMatches = !rule.subject || rule.subject === "*" || rule.subject === subject;
       if (
         subjectMatches &&
-        this.matchesPattern(resource, rule.resourcePattern) &&
+        this.matchesPattern(resource, rule.resourcePattern, true) &&
         this.denyApplies(rule.privilege, privilege)
       ) {
         const decision: AccessDecision = {
@@ -286,7 +341,7 @@ export class GatekeeperMesh {
       if (grant.maxUses !== undefined && (grant.uses ?? 0) >= grant.maxUses) continue;
 
       if (
-        this.matchesPattern(resource, grant.resourcePattern) &&
+        this.matchesPattern(resource, grant.resourcePattern, false) &&
         this.privilegeSatisfied(grant.privilege, privilege)
       ) {
         if (context.consume) {
@@ -347,12 +402,14 @@ export class GatekeeperMesh {
   ): GatekeeperAction<TParams, TResult> {
     const now = this.nowFn();
     const actionId = this.nextId("act");
-    const simulatedResult = simulator(parameters);
+    // The journal keeps its own copy: what is approved is what will be executed.
+    const recorded = structuredClone(parameters);
+    const simulatedResult = copyResult(simulator(structuredClone(parameters)));
 
     const record: GatekeeperAction<TParams, TResult> = {
       actionId,
       operation,
-      parameters,
+      parameters: recorded,
       submittedAtIso: new Date(now).toISOString(),
       status: "SIMULATED",
       simulatedResult,
@@ -363,10 +420,10 @@ export class GatekeeperMesh {
     this.ledger.append(
       "ACTION_PROPOSED",
       actor,
-      { actionId, operation, parameters: parameters as unknown },
+      { actionId, operation, parameters: recorded as unknown },
       now
     );
-    return record;
+    return copyAction(record);
   }
 
   public resolveAction(actionId: string, approve: boolean): GatekeeperAction {
@@ -380,7 +437,6 @@ export class GatekeeperMesh {
     const now = this.nowFn();
     if (approve) {
       action.status = "APPROVED";
-      action.committedResult = action.simulatedResult;
       this.ledger.append(
         "ACTION_APPROVED",
         action.actor ?? "default",
@@ -397,7 +453,7 @@ export class GatekeeperMesh {
       );
     }
 
-    return action;
+    return copyAction(action);
   }
 
   public commitAction<TResult = unknown>(
@@ -410,7 +466,7 @@ export class GatekeeperMesh {
       throw new Error(`Action '${actionId}' must be APPROVED before commit (current: '${action.status}')`);
     }
 
-    const result = executor(action.parameters);
+    const result = executor(structuredClone(action.parameters));
     action.status = "COMMITTED";
     action.committedResult = result;
     this.ledger.append(
@@ -419,19 +475,20 @@ export class GatekeeperMesh {
       { actionId, operation: action.operation },
       this.nowFn()
     );
-    return action as GatekeeperAction<unknown, TResult>;
+    return copyAction(action) as GatekeeperAction<unknown, TResult>;
   }
 
   public getPendingActions(): GatekeeperAction[] {
-    return Array.from(this.actionJournal.values()).filter((a) => a.status === "SIMULATED");
+    return Array.from(this.actionJournal.values()).filter((a) => a.status === "SIMULATED").map(copyAction);
   }
 
   public getAction(actionId: string): GatekeeperAction | undefined {
-    return this.actionJournal.get(actionId);
+    const action = this.actionJournal.get(actionId);
+    return action && copyAction(action);
   }
 
   public getActionJournal(): GatekeeperAction[] {
-    return Array.from(this.actionJournal.values());
+    return Array.from(this.actionJournal.values()).map(copyAction);
   }
 
   /**
@@ -453,7 +510,7 @@ export class GatekeeperMesh {
         continue;
       }
 
-      const handler = handlers[action.operation];
+      const handler = Object.hasOwn(handlers, action.operation) ? handlers[action.operation] : undefined;
       if (!handler) {
         results.push({
           actionId: action.actionId,
@@ -465,16 +522,17 @@ export class GatekeeperMesh {
         continue;
       }
 
-      const result = handler(action.parameters);
-      const matchesCommitted =
-        JSON.stringify(result) === JSON.stringify(action.committedResult);
+      const result = handler(structuredClone(action.parameters));
+      const committed = action.status === "COMMITTED";
+      const matches =
+        canonicalJson(result) === canonicalJson(committed ? action.committedResult : action.simulatedResult);
       results.push({
         actionId: action.actionId,
         operation: action.operation,
         status: action.status,
         replayed: true,
         result,
-        matchesCommitted,
+        ...(committed ? { matchesCommitted: matches } : { matchesSimulated: matches }),
       });
     }
     return results;
@@ -510,39 +568,22 @@ export class GatekeeperMesh {
     return true;
   }
 
-  private matchesPattern(resource: string, pattern: string): boolean {
+  /**
+   * A single trailing `*` matches everything below its prefix ("db/*" covers "db/a/b").
+   * When there are more wildcards before it, it stays within one segment in a grant, but
+   * still covers everything below in a deny rule: a rule must not protect less than it seems.
+   */
+  private matchesPattern(resource: string, pattern: string, isDeny: boolean): boolean {
     if (pattern === "*" || pattern === "**") return true;
     if (!pattern.includes("*")) return resource === pattern;
-
-    // Preserve backward-compatible trailing wildcard behavior (e.g. "db/*")
     if (pattern.endsWith("*") && !pattern.slice(0, -1).includes("*")) {
       return resource.startsWith(pattern.slice(0, -1));
     }
-
-    // Segment-aware glob matching supporting '*' (single segment) and '**' (any depth).
-    // Compiled regexes are cached per pattern; patterns come from registered grants/rules.
-    let re = this.patternCache.get(pattern);
-    if (!re) {
-      const escaped = pattern
-        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-        .replace(/\*\*/g, "__DOUBLE_STAR__")
-        .replace(/\*/g, "[^/]*")
-        .replace(/__DOUBLE_STAR__/g, ".*");
-      re = new RegExp(`^${escaped}$`);
-      if (this.patternCache.size >= 4096) this.patternCache.clear();
-      this.patternCache.set(pattern, re);
-    }
-    return re.test(resource);
+    return globMatches(resource, isDeny && /[^*]\*$/.test(pattern) ? `${pattern}*` : pattern);
   }
 
   private privilegeSatisfied(granted: CapabilityPrivilege, requested: CapabilityPrivilege): boolean {
-    const levels: Record<CapabilityPrivilege, number> = {
-      READ: 1,
-      WRITE: 2,
-      EXECUTE: 3,
-      ADMIN: 4,
-    };
-    return levels[granted] >= levels[requested];
+    return PRIVILEGE_LEVELS[granted] >= PRIVILEGE_LEVELS[requested];
   }
 
   /**
@@ -550,12 +591,6 @@ export class GatekeeperMesh {
    * denying WRITE blocks WRITE, EXECUTE, ADMIN while still allowing READ if granted).
    */
   private denyApplies(denied: CapabilityPrivilege, requested: CapabilityPrivilege): boolean {
-    const levels: Record<CapabilityPrivilege, number> = {
-      READ: 1,
-      WRITE: 2,
-      EXECUTE: 3,
-      ADMIN: 4,
-    };
-    return levels[requested] >= levels[denied];
+    return PRIVILEGE_LEVELS[requested] >= PRIVILEGE_LEVELS[denied];
   }
 }
