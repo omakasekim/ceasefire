@@ -56,7 +56,7 @@ function toUri(path: string): string {
  */
 export function toSarifReport(
   report: DefenseAttestationReport,
-  toolVersion = "0.4.0"
+  toolVersion = "0.4.1"
 ): SarifLog {
   const rulesById = new Map<string, SarifRule>();
   const results: SarifResult[] = [];

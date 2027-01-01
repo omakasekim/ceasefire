@@ -56,7 +56,7 @@ function toUri(path        )         {
  */
 export function toSarifReport(
   report                          ,
-  toolVersion = "0.4.0"
+  toolVersion = "0.4.1"
 )           {
   const rulesById = new Map                   ();
   const results                = [];

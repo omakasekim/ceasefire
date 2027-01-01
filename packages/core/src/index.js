@@ -1,4 +1,4 @@
-export const CEASEFIRE_VERSION = "0.4.0";
+export const CEASEFIRE_VERSION = "0.4.1";
 export * from "./audit-ledger.js";
 export * from "./gatekeeper.js";
 export * from "./sandbox.js";
