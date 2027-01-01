@@ -145,7 +145,7 @@ Exit codes of all commands: 0 passed, 1 wrong usage or unreadable input, 2 block
 
 ## Development
 
-The `.ts` files in `packages/*/src` are the source. `npm run build` strips their types into the `.js` files beside them, which are committed, and into `dist`, which is not. Run it before `npm test`. `@electron/asar` is used only by the tests, as the reference for packing and extraction.
+The `.ts` files in `packages/*/src` are the source. `npm run build` strips their types into the `.js` files beside them, which are committed, and into `dist`, which is not. `npm test` runs it first. `@electron/asar` is used only by the tests, as the reference for packing and extraction.
 
 ## License & Attribution
 

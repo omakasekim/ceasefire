@@ -11,6 +11,7 @@
   ],
   "scripts": {
     "build": "node tools/build.mjs",
+    "pretest": "npm run build",
     "test": "node --test packages/*/test/*.test.mjs",
     "test:defender": "node --test packages/defender/test/*.test.mjs",
     "test:waf": "node --test packages/waf/test/*.test.mjs",
