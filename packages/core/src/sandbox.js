@@ -1,5 +1,5 @@
-import { realpathSync, existsSync, lstatSync, readlinkSync } from "node:fs";
-import { dirname, resolve, relative, isAbsolute, sep } from "node:path";
+import { realpathSync, lstatSync, readlinkSync } from "node:fs";
+import { dirname, join, parse, resolve, relative, isAbsolute, sep } from "node:path";
 import { domainToASCII } from "node:url";
 
                                 
@@ -22,16 +22,26 @@ const DANGEROUS_ENV_KEYS = new Set([
   "NODE_REPL_EXTERNAL_MODULE",
   "BASH_ENV",
   "ENV",
+  "SHELLOPTS",
+  "PS4",
   "PYTHONPATH",
   "PYTHONHOME",
   "PYTHONSTARTUP",
+  "PYTHONUSERBASE",
   "PERL5LIB",
+  "PERLLIB",
   "PERL5OPT",
   "RUBYLIB",
   "RUBYOPT",
   "JAVA_TOOL_OPTIONS",
+  "JDK_JAVA_OPTIONS",
+  "_JAVA_OPTIONS",
+  "GCONV_PATH",
 ]);
 const DANGEROUS_ENV_PREFIXES = ["LD_", "DYLD_", "BASH_FUNC_"];
+
+/** Characters that end or split the host in a URL: "127.0.0.1/" and "x@127.0.0.1" are not names. */
+const NOT_IN_A_HOST = /[\s#/<>?@\\^|]/;
 
 /**
  * Checks whether a hostname or IP literal resolves to loopback, private RFC1918,
@@ -39,14 +49,14 @@ const DANGEROUS_ENV_PREFIXES = ["LD_", "DYLD_", "BASH_FUNC_"];
  * reserved space. Understands obfuscated IPv4 (integer, hex, octal and inet_aton short
  * forms such as 127.1), trailing-dot FQDNs, and IPv6 in any spelling, including
  * IPv4-mapped (::ffff:7f00:1, as WHATWG URL normalizes it), IPv4-compatible, NAT64,
- * 6to4 and Teredo addresses. Unparseable IPv6 literals fail closed.
+ * 6to4 and Teredo addresses. Unparseable IPv6 literals and text that is not a host fail closed.
  */
 export function isPrivateOrReservedHost(rawHost        )          {
   let host = rawHost.trim().toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   // DNS treats "localhost." and "localhost" as the same name
   host = host.replace(/\.+$/, "");
-  if (!host) return true;
+  if (!host || NOT_IN_A_HOST.test(host)) return true;
 
   if (host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal") {
     return true;
@@ -190,45 +200,54 @@ function escapesBase(rel        )          {
 
 const MAX_SYMLINK_HOPS = 40;
 
-function lexists(p        )          {
-  try {
-    lstatSync(p);
-    return true;
-  } catch {
-    return false;
+/**
+ * Canonical location that a write to `targetPath` would land in. Walks the path the way the
+ * operating system does: each link is followed where it stands, also a dangling one, and ".."
+ * after a link leaves the folder that the link leads to. Resolving "link/../x" as text, or a
+ * link's relative target from another name of its folder, gives a different place. Missing
+ * parts are appended as they are. Loops fail closed.
+ */
+function resolveLandingPath(targetPath        )         {
+  // Windows drops ".." from the text of a path before it looks at any link.
+  const path = process.platform === "win32" ? resolve(targetPath) : targetPath;
+  const split = (text        )           => text.split(sep).reverse();
+  const root = parse(path).root;
+  const pending = split(path.slice(root.length));
+  let current = root ? resolve(root) : realpathSync(".");
+  let hops = 0;
+
+  while (pending.length > 0) {
+    const name = pending.pop();
+    if (!name || name === ".") continue;
+    if (name === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, name);
+    const link = readLink(next);
+    if (link === undefined) {
+      current = next;
+      continue;
+    }
+    if (++hops > MAX_SYMLINK_HOPS) {
+      throw new Error(`Sandbox symlink escape violation: too many symlink hops resolving '${targetPath}'`);
+    }
+    const linkRoot = parse(link).root;
+    if (linkRoot) current = resolve(linkRoot);
+    pending.push(...split(link.slice(linkRoot.length)));
   }
+  return current;
 }
 
-/**
- * Canonical location `targetPath` would be written to. Missing trailing components are
- * appended to the real path of the deepest existing ancestor. A dangling symlink is
- * followed to its target (it would create the file there), with loops failing closed.
- */
-function resolveDeepestExistingRealPath(targetPath        , hops = 0)         {
-  if (hops > MAX_SYMLINK_HOPS) {
-    throw new Error(`Sandbox symlink escape violation: too many symlink hops resolving '${targetPath}'`);
+/** The target of a symlink, or undefined for anything else, also for a path that does not exist. */
+function readLink(path        )                     {
+  try {
+    return lstatSync(path).isSymbolicLink() ? readlinkSync(path) : undefined;
+  } catch (err) {
+    const code = (err                         ).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw new Error(`Sandbox confinement violation: cannot resolve '${path}' (${code})`);
   }
-  const abs = resolve(targetPath);
-  const trailing           = [];
-  let current = abs;
-
-  while (!existsSync(current)) {
-    if (lexists(current)) {
-      // Dangling symlink: resolve where it points, then re-append the missing tail.
-      const linkTarget = resolve(dirname(current), readlinkSync(current));
-      return resolveDeepestExistingRealPath(resolve(linkTarget, ...trailing), hops + 1);
-    }
-    const parent = dirname(current);
-    if (parent === current) {
-      return abs;
-    }
-    const base = relative(parent, current);
-    trailing.unshift(base);
-    current = parent;
-  }
-
-  const realBase = realpathSync(current);
-  return trailing.length > 0 ? resolve(realBase, ...trailing) : realBase;
 }
 
 export class SandboxEnvironment {
@@ -284,13 +303,12 @@ export class SandboxEnvironment {
    */
          validateRealPath(targetPath        )         {
     this.validateFileSystemAccess(targetPath);
-    const realTarget = resolveDeepestExistingRealPath(targetPath);
+    const realTarget = resolveLandingPath(targetPath);
 
     if (this.policy.allowedRoots.length > 0) {
       let allowed = false;
       for (const root of this.policy.allowedRoots) {
-        const realRoot = existsSync(root) ? realpathSync(root) : root;
-        const rel = relative(realRoot, realTarget);
+        const rel = relative(resolveLandingPath(root), realTarget);
         if (!escapesBase(rel)) {
           allowed = true;
           break;
@@ -307,7 +325,11 @@ export class SandboxEnvironment {
   }
 
          validateNetworkEgress(destinationHost        )       {
-    if (!destinationHost || containsUnsafeControlChars(destinationHost)) {
+    if (
+      !destinationHost ||
+      containsUnsafeControlChars(destinationHost) ||
+      NOT_IN_A_HOST.test(destinationHost.trim())
+    ) {
       throw new Error("Sandbox network violation: malformed destination host");
     }
     if (!this.policy.allowOutboundNetwork) {

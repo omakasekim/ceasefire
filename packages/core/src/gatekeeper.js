@@ -416,13 +416,14 @@ export class GatekeeperMesh {
       actor,
     };
 
-    this.actionJournal.set(actionId, record                    );
+    // First the ledger: parameters that it cannot record must not leave an action to approve.
     this.ledger.append(
       "ACTION_PROPOSED",
       actor,
       { actionId, operation, parameters: recorded            },
       now
     );
+    this.actionJournal.set(actionId, record                    );
     return copyAction(record);
   }
 

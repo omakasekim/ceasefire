@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+Security
+
+- Sandbox: `validateRealPath` read `..` after a link as text, and a dangling link as if it stood in the folder it was named through. With a link in an allowed root that leads out of it, `root/link/../x` and `root/link/dangling` passed while the write landed outside. Paths are now walked the way the operating system walks them. A root that does not exist yet and is named through a link no longer blocks its own content.
+- Sandbox: text that a URL reads as another host passed `validateNetworkEgress`: `127.0.0.1/` and `user@127.0.0.1` counted as public names, and `evil.test/.example.com` matched an allowed `*.example.com`. Such text is now refused as malformed.
+- Sandbox: `sanitizeEnvironment` also removes `SHELLOPTS`, `PS4`, `PYTHONUSERBASE`, `PERLLIB`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `GCONV_PATH`, which run code in bash, Python, Perl, Java and glibc.
+- Gatekeeper: an action whose parameters the ledger cannot record, such as a `BigInt`, threw but stayed pending, so it could be approved and run without an `ACTION_PROPOSED` entry.
+
+Fixed
+
+- `npm test` in a fresh clone failed three command line tests, because they run the built files. It now builds first.
+
 ## [0.4.0] - 2026-12-24
 
 Security
